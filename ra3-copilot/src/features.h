@@ -212,6 +212,11 @@ enum FeatureIdx {
     FID_COUNT     = 33,      // 0..0x20（0x20 也要能用，否则 g_flags[0x20] 越界读）
 };
 
+// 清掉「选中单位」兜底缓存。删除/击杀之后必须调用：
+//   g_selUnit 是上一次弹药 hook 抓到的对象，游戏回收它之后仍会被 SelBegin 当兜底，
+//   第三次删除踩到被复用的节点即闪退。
+void ClearSelCache();
+
 void SetFeature(int idx, bool on);
 bool GetFeature(int idx);
 void TriggerOneShot(int idx);   // 置 1（cave 内消费后自动清零）

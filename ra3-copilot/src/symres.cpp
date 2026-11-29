@@ -26,6 +26,7 @@ size_t   g_imgSize = 0;
 constexpr uint32_t R_CREATEUNIT = 0x205240;
 constexpr uint32_t R_LEVELUP    = 0x35C200;
 constexpr uint32_t R_KILLUNIT   = 0x39EA50;
+constexpr uint32_t R_DAMAGE     = 0x365190;   // Object::applyDamage(body, delta, attacker)
 constexpr uint32_t R_TMPLFIND   = 0x3E4230;
 constexpr uint32_t R_MOUSEMAP   = 0x1ED4A0;
 constexpr uint32_t R_THINGFACT  = 0x8E6C58;
@@ -45,6 +46,7 @@ constexpr uint32_t R_MODFIND    = 0x0A6BE0;   // modifier 库查表             
 constexpr uint32_t R_CREATEUNIT_S = 0x2440F0;
 constexpr uint32_t R_LEVELUP_S    = 0x39A840;
 constexpr uint32_t R_KILLUNIT_S   = 0x3DCDF0;
+constexpr uint32_t R_DAMAGE_S     = 0x3A3650;   // applyDamage（Steam 版兜底；AOB 优先）
 constexpr uint32_t R_TMPLFIND_S   = 0x422510;
 constexpr uint32_t R_MOUSEMAP_S   = 0x22C500;
 constexpr uint32_t R_THINGFACT_S  = 0x8EBDE8;
@@ -67,6 +69,10 @@ const uint8_t SIG_LEVELUP[] = { 0x55,0x8B,0x6C,0x24,0x08,0x85,0xED,0x57,0x8B,0xF
 const char    MSK_LEVELUP[] = "xxxxxxxxxxxxxxxxxxxx";
 const uint8_t SIG_KILL[] = { 0x81,0xEC,0x9C,0x00,0x00,0x00,0x56,0x8B,0xF1,0x8D,0x4C,0x24,0x08,0xC7,0x44,0x24,0x04,0x08,0x95,0xBE };
 const char    MSK_KILL[] = "xxxxxxxxxxxxxxxxxxxx";
+// Object::applyDamage —— 入口 `mov eax,[esp+8]; test eax,eax; movss xmm1,[esp+4]; push esi; mov esi,ecx`
+// 零售全镜像唯一命中（文件偏移 0x365190）；负 delta 扣血，走游戏自己的死亡处理。
+const uint8_t SIG_DAMAGE[] = { 0x8B,0x44,0x24,0x08,0x85,0xC0,0xF3,0x0F,0x10,0x4C,0x24,0x04,0x56,0x8B,0xF1 };
+const char    MSK_DAMAGE[] = "xxxxxxxxxxxxxxx";
 const uint8_t SIG_FIND[] = { 0x83,0xEC,0x08,0x56,0x8D,0x71,0x28,0x8D,0x44,0x24,0x10,0x50,0x8D,0x4C,0x24,0x08,0x51,0x8B,0xCE,0xE8 };
 const char    MSK_FIND[] = "xxxxxxxxxxxxxxxxxxxx";
 const uint8_t SIG_MOUSE[] = { 0x81,0xEC,0xD0,0x00,0x00,0x00,0x83,0xBC,0x24,0xD4,0x00,0x00,0x00,0x00 };
@@ -206,6 +212,7 @@ uintptr_t DeriveSelMgr() {
 // ---- 缓存与来源 ----
 struct Slot { uintptr_t addr; const char* how; };
 Slot s_create = { 0, "" }, s_level = { 0, "" }, s_kill = { 0, "" }, s_find = { 0, "" };
+Slot s_damage = { 0, "" };
 Slot s_mouse = { 0, "" }, s_fact = { 0, "" }, s_sel = { 0, "" }, s_free = { 0, "" };
 Slot s_dmc = { 0, "" }, s_tint = { 0, "" }, s_setst = { 0, "" };
 Slot s_amod = { 0, "" }, s_rmod = { 0, "" }, s_mfind = { 0, "" };
@@ -243,6 +250,28 @@ void SymInit() {
     ResolveBySig(SIG_CREATE, MSK_CREATE, sizeof(SIG_CREATE), RV(R_CREATEUNIT, R_CREATEUNIT_S), s_create, "创建单位解析失败");
     ResolveBySig(SIG_LEVELUP, MSK_LEVELUP, sizeof(SIG_LEVELUP), RV(R_LEVELUP, R_LEVELUP_S), s_level, "单位升级解析失败");
     ResolveBySig(SIG_KILL, MSK_KILL, sizeof(SIG_KILL), RV(R_KILLUNIT, R_KILLUNIT_S), s_kill, "击杀单位解析失败");
+    // 伤害入口的入口字节是 `mov eax,[esp+8]`，不在 ResolveBySig 的“像函数入口”白名单里，
+    //   所以 AOB 0 命中时单独做一次字节校验再接受 RVA 兜底。
+    {
+        uintptr_t hits[kMaxHits];
+        const int n = ScanAll(SIG_DAMAGE, MSK_DAMAGE, sizeof(SIG_DAMAGE), hits, kMaxHits);
+        if (n >= 1) {
+            s_damage.addr = PickNearest(hits, n, RV(R_DAMAGE, R_DAMAGE_S));
+            s_damage.how  = (n == 1) ? "AOB(唯一)" : "AOB(就近)";
+        } else {
+            const uintptr_t at = reinterpret_cast<uintptr_t>(g_img) + RV(R_DAMAGE, R_DAMAGE_S);
+            uint8_t b[4] = { 0 };
+            bool ok = false;
+            __try { std::memcpy(b, reinterpret_cast<const void*>(at), 4); ok = true; }
+            __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+            if (ok && b[0] == 0x8B && b[1] == 0x44 && b[2] == 0x24 && b[3] == 0x08) {
+                s_damage.addr = at; s_damage.how = "RVA(已校验)";
+            } else {
+                s_damage.addr = 0; s_damage.how = "解析失败";
+                OverlayLogLine(OVLOG_ERR, "伤害入口解析失败");
+            }
+        }
+    }
     ResolveBySig(SIG_MOUSE, MSK_MOUSE, sizeof(SIG_MOUSE), RV(R_MOUSEMAP, R_MOUSEMAP_S), s_mouse, "鼠标地图坐标解析失败");
     ResolveBySig(SIG_FREE, MSK_FREE, sizeof(SIG_FREE), RV(R_FREEBUILD, R_FREEBUILD_S), s_free, "免费建造站点解析失败");
     ResolveBySig(SIG_DRAWSETMC, MSK_DRAWSETMC, sizeof(SIG_DRAWSETMC), RV(R_DRAWSETMC, R_DRAWSETMC_S), s_dmc, "模型条件设置器解析失败");
@@ -306,6 +335,8 @@ void SymInit() {
              (unsigned)s_create.addr, s_create.how, (unsigned)s_level.addr, s_level.how,
              (unsigned)s_kill.addr, s_kill.how);
     OverlayLogLine(s_create.addr ? OVLOG_OK : OVLOG_ERR, buf);
+    snprintf(buf, sizeof(buf), "[符号] 伤害入口=%08X(%s)", (unsigned)s_damage.addr, s_damage.how);
+    OverlayLogLine(s_damage.addr ? OVLOG_OK : OVLOG_ERR, buf);
     snprintf(buf, sizeof(buf), "[符号] 选中管理器=%08X(%s)  免费建造站点=%08X(%s)",
              (unsigned)s_sel.addr, s_sel.how, (unsigned)s_free.addr, s_free.how);
     OverlayLogLine(OVLOG_OK, buf);
@@ -314,6 +345,7 @@ void SymInit() {
 uintptr_t SymCreateUnit() { return s_create.addr; }
 uintptr_t SymLevelUp()    { return s_level.addr; }
 uintptr_t SymKillUnit()   { return s_kill.addr; }
+uintptr_t SymDamage()     { return s_damage.addr; }
 uintptr_t SymTmplFind()   { return s_find.addr; }
 uintptr_t SymMouseMap()   { return s_mouse.addr; }
 uintptr_t SymThingFactory() { return s_fact.addr; }
@@ -331,6 +363,7 @@ const char* SymHow(const char* name) {
     if (strcmp(name, "create") == 0) return s_create.how;
     if (strcmp(name, "level") == 0)  return s_level.how;
     if (strcmp(name, "kill") == 0)   return s_kill.how;
+    if (strcmp(name, "damage") == 0) return s_damage.how;
     if (strcmp(name, "find") == 0)   return s_find.how;
     if (strcmp(name, "mouse") == 0)  return s_mouse.how;
     if (strcmp(name, "fact") == 0)   return s_fact.how;

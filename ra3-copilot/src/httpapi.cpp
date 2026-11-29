@@ -191,6 +191,19 @@ static char g_scriptArgs[4][96];
 // 引擎里大量接口收的是 interned name key / const char*，没有这块就没法按名字查模板。
 static char g_strScratch[8][128];
 
+// /aicall 改投游戏主线程：0x6DDC40 在渲染线程跑时撞对象（C0000005 @0x6DDC65，2026-11-07）。
+// 本构建 __try 是空操作，护栏靠调用方只传已验证的 this；投递本身用删除功能的同一条通道。
+struct ThisCallReq {
+    uintptr_t fn, thiz, a0, a1, a2;
+    int na;
+    uintptr_t ret;
+};
+int ThisCallOnMainThunk(void* p) {
+    ThisCallReq* r = static_cast<ThisCallReq*>(p);
+    r->ret = CallThisFn(r->fn, r->thiz, r->a0, r->a1, r->a2, r->na);
+    return 0;
+}
+
 // 自动落点候选：几何在 HTTP 线程算（只读样本），引擎校验与召唤在渲染线程。
 // PostAndWaitN 串行化 → 两个线程不会同时碰这份缓冲。
 static ra3::AutoPlaceCand g_autoCand[4];
@@ -226,9 +239,12 @@ void ExecCmd(CmdSlot& c) {
     case 7:     // 收编
         CmdReply("capture=%d %s", ActSetOwner(), SummonLastError());
         break;
-    case 8:     // 摧毁选中
-        CmdReply("kill=%d", ActKillSelected());
+    case 8: {   // 摧毁选中
+        const int r = ActKillSelected();
+        if (r > 0) CmdReply("kill=%d", r);
+        else       CmdReply("kill=%d %s", r, SummonLastError());
         break;
+    }
     case 9:     // 满级
         CmdReply("rank=%d %s", ActRank(), SummonLastError());
         break;
@@ -288,8 +304,15 @@ void ExecCmd(CmdSlot& c) {
         break;
     }
     case 20: {  // aicall: a1=fnVA a2=this a3..a5=栈参a0,a1,a2 a6=栈参数量(0..3)
-        uintptr_t r = CallThisFn((uintptr_t)c.a1, (uintptr_t)c.a2,
-                                 (uintptr_t)c.a3, (uintptr_t)c.a4, (uintptr_t)c.a5, (int)c.a6);
+        // 必须投游戏主线程：本槽位本身在渲染线程跑，直接调会把逻辑线程的对象踩坏。
+        ThisCallReq req = { (uintptr_t)c.a1, (uintptr_t)c.a2,
+                            (uintptr_t)c.a3, (uintptr_t)c.a4, (uintptr_t)c.a5, (int)c.a6, 0 };
+        if (!CallOnGameThread(ThisCallOnMainThunk, &req, nullptr, 2000)) {
+            CmdReply("aicall fn=%08X this=%08X 未执行：游戏主线程 2 秒未响应",
+                     (unsigned)c.a1, (unsigned)c.a2);
+            break;
+        }
+        uintptr_t r = req.ret;
         if (r == 0xDEADDEADu) {
             uintptr_t ea = 0; uint32_t ec = 0; LastThisCallExc(&ea, &ec);
             CmdReply("aicall fn=%08X this=%08X ret=DEADDEAD exc@%08X code=%08X",
@@ -2315,7 +2338,23 @@ void Handle(SOCKET c, char* req) {
         return;
     }
 #endif
-    PostAndWaitN(fn, args, na, r, sizeof(r));
+    if (fn == 20) {
+        // aicall：由 HTTP 线程直接 PostMessage 给主线程。经渲染线程再 SendMessage 会和
+        //   等收帧的主线程互等（2026-11-07 实测 /aicall、/kill 全部 2 秒超时）。
+        ThisCallReq req = { (uintptr_t)(uint32_t)args[0], (uintptr_t)(uint32_t)args[1],
+                            (uintptr_t)(uint32_t)args[2], (uintptr_t)(uint32_t)args[3],
+                            (uintptr_t)(uint32_t)args[4], args[5], 0 };
+        intptr_t ignored = 0;
+        if (PostToGameThread(ThisCallOnMainThunk, &req, &ignored, 2000))
+            _snprintf_s(r, sizeof(r), _TRUNCATE, "aicall fn=%08X this=%08X ret=%08X",
+                        (unsigned)args[0], (unsigned)args[1], (unsigned)req.ret);
+        else
+            _snprintf_s(r, sizeof(r), _TRUNCATE,
+                        "aicall fn=%08X this=%08X 未执行：游戏主线程 2 秒未响应",
+                        (unsigned)args[0], (unsigned)args[1]);
+    } else {
+        PostAndWaitN(fn, args, na, r, sizeof(r));
+    }
     _snprintf_s(out, sizeof(out), _TRUNCATE, "%s", r);
     if (isAi) { InterlockedIncrement(&g_aiCalls); AiLogLine("AI %s -> %s", path, r); }
     HttpSend(c, out, (int)strlen(out));
