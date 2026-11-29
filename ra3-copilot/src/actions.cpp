@@ -87,6 +87,9 @@ typedef void  (__cdecl*    TerrainSnap_t)(float* src, float* dst, int a, int b);
 typedef void  (__cdecl*    ScreenToWorld_t)(void* src, void* dst, int a, int b);
 typedef void  (__fastcall* LevelUp_t)(void* unit, void* edx, int a, int b, int c);
 typedef void  (__fastcall* KillUnit_t)(void* body, void* edx, int a, int b, int c);   // 0x39EA50 thiscall(body,6,19,0)
+// 0x765190：__thiscall(HP body, float delta, attacker)，ret 8。ecx = [Thing+0x33C]，不是 Thing。
+// 负 delta 扣血，HP<=0 时走游戏自己的死亡处理（0x727890）；比脚本式 KillUnit 温和。
+typedef void  (__thiscall* Damage_t)(void* body, float delta, void* attacker);
 
 // Linux/clang i686 构建没有 SEH：-D__try=if(1) 把 __try/__except 整段编译成空操作，
 // 这里必须先用 VirtualQuery 证明"这段内存可读"再解引用，否则护栏形同虚设。
@@ -740,37 +743,107 @@ int ActSetOwner() {
     return n;
 }
 
-int ActKillSelected() {
+// 定义在本文件下方（弹药目标复用同一判据）：模板哈希用于识别「地址被回收给别的东西」。
+uint32_t ThingHashOf(uintptr_t th);
+
+bool SelBeginStrict(SelIter& it) {
+    it.count = 0; it.node = 0; it.single = 0;
+    uintptr_t mgrGlob = SymSelMgr();
+    uint32_t mgr = 0;
+    if (!mgrGlob || !SafeRead32(mgrGlob, mgr) || !mgr) return false;
+    uint32_t count = 0, node = 0;
+    if (!SafeRead32(mgr + 0x5c, count) || !SafeRead32(mgr + 0x50, node)) return false;
+    if (count == 0 || count > 256 || !node) return false;
+    it.count = static_cast<int>(count);
+    it.node = node;
+    return true;
+}
+
+// 真正的实现：必须在游戏主线程跑（读选中链表 + 走引擎死亡流程）。
+static int KillSelectedOnMain() {
     SelIter it;
-    if (!SelBegin(it)) { SetErr("没有选中单位（先在游戏里选中）"); return 0; }
+    // 严格只用实时选中链表：g_selUnit 是旧 hook 缓存，对象被回收后仍会被当兜底。
+    if (!SelBeginStrict(it)) { SetErr("没有选中单位（先在游戏里选中）"); return 0; }
     if (g_noGameCall) { SetErr("已开启「禁用游戏函数调用」，摧毁被跳过"); return -1; }
     R3_LOG(0, "[动作] 摧毁单位 → 开始（选中 %d 个）", it.count);
-    uintptr_t fnAddr = SymKillUnit();          // = 0x39EA50
-    if (!fnAddr) { SetErr("击杀函数未解析到"); return -1; }
-    auto fn = reinterpret_cast<KillUnit_t>(fnAddr);
-    // 先把选中单位全部收集到数组，再逐个击杀（2026-10-15 闪退修复）：
-    //    击杀会让游戏把该单位从"选中链表"里摘掉 —— 边遍历边杀会拿到野指针 → 闪退。
-    uintptr_t tgt[64];
+
+    const uintptr_t dmgAddr  = SymDamage();    // 0x765190：游戏正常伤害/死亡流程
+    const uintptr_t killAddr = SymKillUnit();  // 0x39EA50：兜底（脚本式）
+    if (!dmgAddr && !killAddr) { SetErr("伤害/击杀函数均未解析到"); return -1; }
+    auto dmg  = reinterpret_cast<Damage_t>(dmgAddr);
+    auto kill = reinterpret_cast<KillUnit_t>(killAddr);
+
+    // 先收集再执行（击杀会让游戏把单位从选中链表摘掉，边遍历边杀会拿野指针）。
+    // 记录模板哈希：地址在收集与调用之间被回收复用时可识别出来。
+    struct Tgt { uintptr_t thing; uint32_t hash; };
+    Tgt tgt[64];
     int nTgt = 0;
     uintptr_t obj;
     while ((obj = SelNext(it)) != 0) {
         if (nTgt >= 64) break;
-        // 基于 CE：目标 = [obj+0x138]（body）
-        uintptr_t b = BodyOf(obj);
-        if (!b) { ++g_guardSkip; continue; }
-        if (!LooksLikeGameObject(b)) { ++g_guardSkip; continue; }
-        tgt[nTgt++] = b;
+        uintptr_t thing = BodyOf(obj);
+        if (!thing) { ++g_guardSkip; continue; }
+        // Drawable -> Thing 必须互指；只看 +0x138 可能把普通字段当指针。
+        if (thing != obj) {
+            uint32_t back = 0;
+            if (!SafeRead32(thing + 0xF4, back) || back != static_cast<uint32_t>(obj)) {
+                ++g_guardSkip; continue;
+            }
+        }
+        const uint32_t h = ThingHashOf(thing);
+        if (!h) { ++g_guardSkip; continue; }
+        bool dup = false;
+        for (int k = 0; k < nTgt; ++k) if (tgt[k].thing == thing) { dup = true; break; }
+        if (dup) continue;
+        tgt[nTgt].thing = thing;
+        tgt[nTgt].hash  = h;
+        ++nTgt;
     }
+
     int n = 0;
     for (int i = 0; i < nTgt; ++i) {
-        __try {
-            CrashMark("KillUnit", tgt[i], 0, 0);
-            fn(reinterpret_cast<void*>(tgt[i]), nullptr, 6, 19, 0);   // thiscall(body, 6, 19, 0)
-            ++n;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        const uintptr_t thing = tgt[i].thing;
+        // 收集到调用之间可能已死/被回收：重读哈希与血量体，任一不符就跳过。
+        if (!LooksLikeGameObject(thing) || ThingHashOf(thing) != tgt[i].hash) { ++g_guardSkip; continue; }
+        uint32_t hpBody = 0;
+        if (!SafeRead32(thing + OFF_HPBODY, hpBody) || !hpBody || !IsMemOk(hpBody, 0x44, false)) {
+            ++g_guardSkip; continue;
+        }
+        // 主路径必须是脚本式击杀：它构造伤害信息走 0x78E2F0 -> 0x778D00（倒塌/爆炸表现）。
+        // 只写血量（0x765190）任务脚本会判定死亡，但建筑立在原地 —— 2026-11-07 实测。
+        CrashMark("KillUnit", thing, tgt[i].hash, thing);
+        if (kill) {
+            __try { kill(reinterpret_cast<void*>(thing), nullptr, 6, 19, 0); ++n; }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        } else if (dmg) {
+            // 兜底：击杀入口解析失败才直写血量（只清血条，没有倒塌表现）。
+            __try { dmg(reinterpret_cast<void*>(hpBody), -1.0e9f, nullptr); ++n; }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        // 事后诊断：区分「没执行」和「执行了但没表现」。
+        uint32_t afterFlags = 0, afterHpBits = 0;
+        float afterHp = -1.0f;
+        if (SafeRead32(thing + 0x471, afterFlags) && SafeRead32(hpBody + 4, afterHpBits))
+            memcpy(&afterHp, &afterHpBits, 4);
+        R3_LOG(0, "[动作] 击杀 %08X 后 dead=%u hp=%.0f",
+               (unsigned)thing, afterFlags & 1u, afterHp);
     }
+    if (n) ClearSelCache();
     if (!n) SetErr("没有可摧毁的目标");
     return n;
+}
+
+static int KillSelectedThunk(void*) { return KillSelectedOnMain(); }
+
+// 销毁要走引擎死亡流程（会改 Lua/脚本状态），必须在游戏主线程执行：
+//   渲染线程直接跑会和正在跑脚本的主线程抢同一批对象 —— 崩溃点实测在 Lua 错误格式化里。
+int ActKillSelected() {
+    if (GetCurrentThreadId() == GameMainTid()) return KillSelectedOnMain();
+    intptr_t r = 0;
+    if (CallOnGameThread(KillSelectedThunk, nullptr, &r, 2000)) return static_cast<int>(r);
+    if (!GameMainTid()) return KillSelectedOnMain();   // 覆盖层没起来、抓不到主线程：只能就地执行
+    SetErr("游戏主线程 2 秒未响应，已取消（避免闪退）");
+    return 0;
 }
 
 typedef int (__thiscall* SetStatus_t)(void* thing, int status, int on);   // Object::SetStatus，ret 8
@@ -2758,24 +2831,45 @@ void BurstSetErr(const char* s) {
 //   实测传 body 不消耗箱子、死亡开火也不触发（靶无冻结指纹）；传 Thing 立刻生效。
 // 地址复用防护：模板哈希必须等于本次创建时请求的哈希 ——
 //   引擎会把已销毁对象的地址分给新对象（research/crates/06 §三），只认 vtable 会误杀。
-bool BurstKillChecked(uintptr_t thing, uint32_t hash) {
+// 这段必须在游戏主线程跑（会走引擎死亡流程），BurstKillChecked 负责投递。
+static bool BurstKillOnMain(uintptr_t thing, uint32_t hash, char* err, size_t errsz) {
     const uintptr_t fnAddr = SymKillUnit();
-    if (!fnAddr) { BurstSetErr("击杀函数未解析到（符号解析失败）"); return false; }
-    if (!LooksLikeGameObject(thing)) { BurstSetErr("对象不像游戏对象（护栏拦下）"); return false; }
+    if (!fnAddr) { _snprintf_s(err, errsz, _TRUNCATE, "击杀函数未解析到（符号解析失败）"); return false; }
+    if (!LooksLikeGameObject(thing)) { _snprintf_s(err, errsz, _TRUNCATE, "对象不像游戏对象（护栏拦下）"); return false; }
     uint32_t tmpl = 0, h = 0;
-    if (!SafeRead32(thing + 4, tmpl) || !tmpl) { BurstSetErr("读不到模板指针"); return false; }
+    if (!SafeRead32(thing + 4, tmpl) || !tmpl) { _snprintf_s(err, errsz, _TRUNCATE, "读不到模板指针"); return false; }
     if (!SafeRead32(tmpl + 8, h) || h != hash) {
-        _snprintf_s(g_burstErr, sizeof(g_burstErr), _TRUNCATE,
+        _snprintf_s(err, errsz, _TRUNCATE,
                     "模板哈希 %08X ≠ 请求 %08X（地址已被复用，拒绝开火）", h, hash);
         return false;
     }
     auto fn = reinterpret_cast<KillUnit_t>(fnAddr);
     __try { fn(reinterpret_cast<void*>(thing), nullptr, 6, 1, 0); }   // 拾取链原生参数
     __except (EXCEPTION_EXECUTE_HANDLER) {
-        BurstSetErr("KillUnit 调用异常");
+        _snprintf_s(err, errsz, _TRUNCATE, "KillUnit 调用异常");
         return false;
     }
     return true;
+}
+
+struct BurstKillReq { uintptr_t thing; uint32_t hash; bool ok; char err[160]; };
+static int BurstKillThunk(void* p) {
+    BurstKillReq* q = static_cast<BurstKillReq*>(p);
+    q->ok = BurstKillOnMain(q->thing, q->hash, q->err, sizeof(q->err));
+    return 0;
+}
+
+bool BurstKillChecked(uintptr_t thing, uint32_t hash) {
+    BurstKillReq q = { thing, hash, false, { 0 } };
+    if (!GameMainTid() || GetCurrentThreadId() == GameMainTid()) {
+        q.ok = BurstKillOnMain(thing, hash, q.err, sizeof(q.err));
+    } else if (!CallOnGameThread(BurstKillThunk, &q, nullptr, 2000)) {
+        BurstSetErr("游戏主线程 2 秒未响应，已取消（避免闪退）");
+        return false;
+    }
+    if (q.ok) ClearSelCache();
+    else      BurstSetErr(q.err);
+    return q.ok;
 }
 
 } // namespace

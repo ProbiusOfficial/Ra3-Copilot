@@ -49,6 +49,17 @@ void OverlayLogLine(int kind, const char* text);
 // 「视野中心」落点要拿它的客户区尺寸算中心像素。
 HWND GameWindow();
 
+// 游戏主线程（创建游戏窗口、跑逻辑与 Lua 脚本的线程）。0 = 还没捕获到。
+// 渲染跑在另一条线程上：实测 BeginScene tid=1092，而脚本/死亡处理崩在 tid=260。
+// 从渲染线程直接走死亡流程会与脚本线程打架 → 闪退；危险游戏动作必须投递回主线程。
+DWORD GameMainTid();
+// 把 fn(arg) 投递到游戏主线程执行（SendMessageTimeout，超时返回 false）。
+// 当前已在主线程时直接调用。返回 true 表示 fn 执行过，*out = 其返回值。
+bool CallOnGameThread(int (*fn)(void*), void* arg, intptr_t* out, DWORD timeoutMs);
+// 非阻塞投递版：PostMessage + 事件等待。渲染线程用 SendMessage 会和「等收帧」的主线程互等
+//   （2026-11-07 实测 /aicall、/kill 全部 2 秒超时）。调用方阻塞，渲染线程不受影响。
+bool PostToGameThread(int (*fn)(void*), void* arg, intptr_t* out, DWORD timeoutMs);
+
 // 取最近捕获的 d3d9 视图矩阵（相机）—— 仅诊断用：游戏不走 SetTransform 传 3D 相机
 // （实测 34530 次调用全是单位矩阵），所以落点不能用它做反投影；返回是否有效
 bool GetViewMatrix(float out[16]);

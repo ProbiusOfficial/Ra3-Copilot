@@ -158,6 +158,12 @@ SwapPresent_t g_origSwapPresent = nullptr;
 SetTransform_t g_origSetTransform = nullptr;
 WNDPROC       g_origWndProc     = nullptr;
 
+// 游戏主线程 = 创建游戏窗口、跑逻辑与 Lua 脚本的线程。渲染是另一条线程
+// （实测 BeginScene tid=1092；0x922110 / Lua 格式化崩溃都在 tid=260 上），
+// 所以「从渲染线程直接调死亡流程」会和脚本线程打架。危险动作要投递回来。
+static DWORD g_gameMainTid = 0;
+constexpr UINT WM_RA3_CALL = WM_APP + 0x3A7;   // CallOnGameThread 的私有消息
+
 // 菜单在游戏窗口客户区里的矩形（用于"吞掉落在菜单上的鼠标消息"）
 // 可见面板的矩形（每帧由 BuildUI 填充，最多 12 个）——
 // 多浮动面板后不能再只用一个矩形：鼠标落在【任一】面板上都要吞掉消息，否则点面板=点游戏世界
@@ -404,12 +410,13 @@ LONG WINAPI Ra3CrashFilter(EXCEPTION_POINTERS* ep) {
             char b[512];
             _snprintf_s(b, sizeof(b), _TRUNCATE,
                         "[崩溃] code=%08X 出错地址=%08X 模块=%s base=%08X rva=%08X "
-                        "bootStep=%d(%s) stage=%s tid=%u | "
+                        "bootStep=%d(%s) stage=%s tid=%u main=%u | "
                         "EAX=%08X EBX=%08X ECX=%08X EDX=%08X ESI=%08X EDI=%08X EBP=%08X ESP=%08X",
                         (unsigned)er->ExceptionCode, (unsigned)ctx->Eip, modName,
                         (unsigned)modBase, (unsigned)rva,
                         g_bootStep, g_bootName ? g_bootName : "?",
                         g_stage ? g_stage : "?", (unsigned)GetCurrentThreadId(),
+                        (unsigned)g_gameMainTid,
                         (unsigned)ctx->Eax, (unsigned)ctx->Ebx, (unsigned)ctx->Ecx,
                         (unsigned)ctx->Edx, (unsigned)ctx->Esi, (unsigned)ctx->Edi,
                         (unsigned)ctx->Ebp, (unsigned)ctx->Esp);
@@ -455,6 +462,17 @@ HWND FindGameWnd() {
     return found;
 }
 
+
+// PostToGameThread 的异步调用槽：HTTP 线程 PostMessage 后等事件，主线程执行完写 ret。
+// state: 0=待执行 1=主线程已接管 2=调用方已超时放弃（由主线程释放）
+struct AsyncMainCall {
+    int (*fn)(void*);
+    void* arg;
+    HANDLE done;
+    volatile LONG state;
+    intptr_t ret;
+};
+
 // g_inHook 计数包装：窗口消息处理期间同样禁止 FreeLibrary（卸载线程靠它判「无人还在 DLL 里」）
 LRESULT CALLBACK OverlayWndProcBody(HWND h, UINT msg, WPARAM w, LPARAM l);
 LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
@@ -464,6 +482,22 @@ LRESULT CALLBACK OverlayWndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return r;
 }
 LRESULT CALLBACK OverlayWndProcBody(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    // 危险游戏动作从渲染线程投递过来：在这里（游戏主线程）执行
+    if (msg == WM_RA3_CALL) {
+        if (!w && l) {   // PostToGameThread：异步槽（w=0，l=AsyncMainCall*）
+            AsyncMainCall* p = reinterpret_cast<AsyncMainCall*>(l);
+            if (InterlockedCompareExchange(&p->state, 1, 0) == 0) {
+                p->ret = p->fn ? p->fn(p->arg) : 0;
+                SetEvent(p->done);
+            } else {         // 调用方已超时放弃，这里负责释放
+                CloseHandle(p->done);
+                HeapFree(GetProcessHeap(), 0, p);
+            }
+            return 0;
+        }
+        int (*fn)(void*) = reinterpret_cast<int (*)(void*)>(w);
+        return fn ? static_cast<LRESULT>(fn(reinterpret_cast<void*>(l))) : 0;
+    }
     // 关键：鼠标落在菜单上时，把鼠标消息**吞掉**，不要传给游戏
     //   （否则点菜单等于点游戏世界 → 选择丢失/下错命令）
     if (g_ov.imguiReady && g_cfg.visible && g_cfg.blockInput) {
@@ -714,6 +748,10 @@ void EnsureImGui(IDirect3DDevice9* dev) {
         g_origWndProc = reinterpret_cast<WNDPROC>(
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(OverlayWndProc)));
         g_telemWndHooked = g_origWndProc ? 1 : 0;
+        // 窗口所属线程 = 跑逻辑/脚本的主线程；危险动作投递到这里执行
+        g_gameMainTid = GetWindowThreadProcessId(hwnd, nullptr);
+        BootLog("游戏主线程 tid=%u（窗口=%p，当前渲染线程=%u）",
+                (unsigned)g_gameMainTid, (void*)hwnd, (unsigned)GetCurrentThreadId());
     }
     g_ov.device = dev;
 
@@ -3279,6 +3317,62 @@ DWORD WINAPI InputThread(LPVOID) {
 }
 
 } // namespace
+
+DWORD GameMainTid() { return g_gameMainTid; }
+
+bool CallOnGameThread(int (*fn)(void*), void* arg, intptr_t* out, DWORD timeoutMs) {
+    if (out) *out = 0;
+    if (!fn) return false;
+    if (g_gameMainTid && GetCurrentThreadId() == g_gameMainTid) {
+        if (out) *out = fn(arg);
+        return true;
+    }
+    HWND h = g_ov.wnd ? g_ov.wnd : FindGameWnd();
+    if (!h || !IsWindow(h)) return false;
+    DWORD_PTR res = 0;
+    // 同线程 SendMessage 会直接进 OverlayWndProcBody，不会死等。
+    // SMTO_ABORTIFHUNG：主线程卡住时按超时返回，不把渲染线程一起拖死。
+    if (!SendMessageTimeoutW(h, WM_RA3_CALL, reinterpret_cast<WPARAM>(fn),
+                             reinterpret_cast<LPARAM>(arg),
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMs, &res))
+        return false;
+    if (out) *out = static_cast<intptr_t>(res);
+    return true;
+}
+
+bool PostToGameThread(int (*fn)(void*), void* arg, intptr_t* out, DWORD timeoutMs) {
+    if (out) *out = 0;
+    if (!fn) return false;
+    if (g_gameMainTid && GetCurrentThreadId() == g_gameMainTid) {
+        if (out) *out = fn(arg);
+        return true;
+    }
+    HWND h = g_ov.wnd ? g_ov.wnd : FindGameWnd();
+    if (!h || !IsWindow(h)) return false;
+    AsyncMainCall* p = static_cast<AsyncMainCall*>(
+        HeapAlloc(GetProcessHeap(), 0, sizeof(AsyncMainCall)));
+    if (!p) return false;
+    p->fn = fn; p->arg = arg; p->state = 0; p->ret = 0;
+    p->done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!p->done) { HeapFree(GetProcessHeap(), 0, p); return false; }
+    if (!PostMessageW(h, WM_RA3_CALL, 0, reinterpret_cast<LPARAM>(p))) {
+        CloseHandle(p->done);
+        HeapFree(GetProcessHeap(), 0, p);
+        return false;
+    }
+    if (WaitForSingleObject(p->done, timeoutMs) == WAIT_OBJECT_0) {
+        if (out) *out = p->ret;
+        if (InterlockedCompareExchange(&p->state, 3, 1) == 1) {   // 主线程已写完，回收
+            CloseHandle(p->done);
+            HeapFree(GetProcessHeap(), 0, p);
+        }
+        return true;
+    }
+    // 超时：标记放弃，成功时由主线程执行那一刻释放。
+    // shortcut: CAS 失败=主线程已接管，这块 ~20 字节留到进程结束（每次超时最多一块）。
+    InterlockedCompareExchange(&p->state, 2, 0);
+    return false;
+}
 
 // 启动探针的对外口子（内部用 BootWriteV，声明见 overlay.h）。
 void BootLog(const char* fmt, ...) {
