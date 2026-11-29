@@ -14,6 +14,7 @@ void SymInit();
 uintptr_t SymCreateUnit();     // cdecl(0, tmpl, float* pos, team, team+0x10) -> object*
 uintptr_t SymLevelUp();        // __fastcall(unit) + cdecl(3, 1, 0)
 uintptr_t SymKillUnit();       // __fastcall(unit) + cdecl(6, 19, 0)
+uintptr_t SymDamage();         // __thiscall(body, float delta, attacker)，ret 8；负 delta 扣血
 uintptr_t SymTmplFind();       // __fastcall(store, hash) -> template*
 uintptr_t SymMouseMap();       // 鼠标地图坐标函数
 uintptr_t SymDrawSetMC();      // __thiscall(Drawable*) + (const u32 mc[15], int notify, int) —— Drawable::setModelConditionState

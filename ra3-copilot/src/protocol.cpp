@@ -1,6 +1,7 @@
 // protocol.cpp - 秘密协议：协议点 / 全协议 / 授予（实验）
 #include "protocol.h"
 #include "features.h"
+#include "overlay.h"     // GameMainTid/CallOnGameThread：Lua 动作要回主线程执行
 #include "hook.h"        // IsSteamBuild：按构建取 RVA
 
 // ---- 引擎侧全局（两个构建的绝对地址不同，这里是 VA 不是 RVA）----
@@ -274,9 +275,9 @@ int LuaCallRva(uint32_t rva, const char* a1, const char* a2, const char* a3,
 // 所以动作名和各参数都必须压成普通 Lua 串（tag=3）。之前用 tag=4（引擎串）是给
 // `ObjectDescription`（0x178670）那个旧误判服务的，对真入口只会取不到值。
 // mode 保留兼容：mode=1 时只影响日志，不再改变压栈类型。
-int LuaExecuteAction(const char* action, const char* a1, const char* a2, const char* a3,
-                     char* out, size_t outsz, int mode) {
-    (void)mode;
+// 真正执行的一段：必须在游戏主线程（跑 Lua 脚本的那条）。
+static int LuaExecuteActionOnMain(const char* action, const char* a1, const char* a2, const char* a3,
+                                  char* out, size_t outsz) {
     if (!action || !action[0]) {
         if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "action 为空");
         return -1;
@@ -289,6 +290,34 @@ int LuaExecuteAction(const char* action, const char* a1, const char* a2, const c
     const int r = LuaPushAndCall(GameBase() + kRvaLuaExecuteAction, strs, 4, out, outsz,
                                  /*engStr=*/false, /*paramsAsLua=*/false);
     return r;
+}
+
+struct LuaActionReq {
+    const char* a[4];
+    char* out;
+    size_t outsz;
+    int ret;
+};
+
+static int LuaActionOnMainThunk(void* p) {
+    LuaActionReq* r = static_cast<LuaActionReq*>(p);
+    r->ret = LuaExecuteActionOnMain(r->a[0], r->a[1], r->a[2], r->a[3], r->out, r->outsz);
+    return 0;
+}
+
+int LuaExecuteAction(const char* action, const char* a1, const char* a2, const char* a3,
+                     char* out, size_t outsz, int mode) {
+    (void)mode;
+    // /action 走的是渲染线程（PostAndWaitN）；Lua 状态归主线程所有，直接跑会和脚本线程
+    //   抢同一批对象（和删除闪退同类的竞态）。投递过去，2 秒不响应就取消而不是硬跑。
+    if (!GameMainTid() || GetCurrentThreadId() == GameMainTid())
+        return LuaExecuteActionOnMain(action, a1, a2, a3, out, outsz);   // 覆盖层没起来：只能就地执行
+    LuaActionReq req = { { action, a1, a2, a3 }, out, outsz, -1 };
+    if (!CallOnGameThread(LuaActionOnMainThunk, &req, nullptr, 2000)) {
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "游戏主线程 2 秒未响应，已取消（避免闪退）");
+        return -1;
+    }
+    return req.ret;
 }
 
 // 自检：到 Lua 栈上实际走一遍压栈/取串，报每一步的返回值。

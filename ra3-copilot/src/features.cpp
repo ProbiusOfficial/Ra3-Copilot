@@ -9,6 +9,13 @@
 
 namespace ra3 {
 
+// 删除/击杀后清掉选中兜底缓存：SelBegin 只应信任选中管理器的实时链表，
+//   旧 g_selUnit 可能已被引擎回收并复用（第三次删除闪退的加速器）。
+void ClearSelCache() {
+    g_selUnit = 0;
+    g_selTick = 0;
+}
+
 // ---- stub 引用的全局量定义 ----
 extern "C" {
 uint32_t g_localPlayerId  = 0;
