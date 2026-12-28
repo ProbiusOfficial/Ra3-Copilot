@@ -102,11 +102,15 @@ bool g_loaded = false;
 bool g_http = false;
 bool g_moduleUnknown = false;
 bool g_busy = false;
-bool g_autoInject = false;
+bool g_autoInject = true;
 bool g_minimizeAfter = true;
 bool g_autoOnce = false;
 bool g_chainReload = false;
 bool g_relaunching = false;
+bool g_closing = false;
+DWORD g_skipAutoPid = 0;       // 手动卸载或多次失败后跳过当前 PID，游戏重启后自动恢复
+DWORD g_autoRetryAfter = 0;    // 注入失败后的退避时间戳
+int   g_autoFailCount = 0;
 
 std::vector<LogEntry> g_logs;
 bool g_logDirty = false;
@@ -592,7 +596,7 @@ bool ApplyKey(int target, int vk, bool ctrl) {
 }
 
 void LoadConfig() {
-    g_autoInject = ReadConfig(L"auto_inject", L"0") == L"1";
+    g_autoInject = ReadConfig(L"auto_inject", L"1") == L"1";
     g_minimizeAfter = ReadConfig(L"minimize_after", L"1") == L"1";
     g_launcherPath = ReadConfig(L"game_launcher", L"");
 }
@@ -1102,7 +1106,12 @@ void DrawMainPage() {
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("运行目录 / MCP 配置 / 快捷键");
 
-    if (ImGui::Checkbox("自动注入", &g_autoInject)) SaveConfig();
+    if (ImGui::Checkbox("自动注入", &g_autoInject)) {
+        if (g_autoInject) { g_skipAutoPid = 0; g_autoFailCount = 0; }
+        SaveConfig();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("检测到游戏进程自动注入；关闭启动器时自动取消注入（游戏目录零残留）");
     ImGui::SameLine(0, 18 * s);
     if (ImGui::Checkbox("注入后最小化", &g_minimizeAfter)) SaveConfig();
     if (ImGui::IsItemHovered())
@@ -1565,20 +1574,36 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         bool handoff = false;
         if (r) {
             AppendLog(r->message, r->ok ? LOG_OK : LOG_ERR);
+            if (g_closing) {
+                delete r;
+                g_running = false;
+                DestroyWindow(h);
+                return 0;
+            }
             if (r->ok) {
-                if (!r->unload && g_minimizeAfter) ShowWindow(h, SW_MINIMIZE);
-                if (r->unload && g_chainReload) {
+                g_autoFailCount = 0;
+                if (!r->unload) {
+                    g_skipAutoPid = 0;
+                    if (g_minimizeAfter) ShowWindow(h, SW_MINIMIZE);
+                } else if (g_chainReload) {
                     g_chainReload = false;
                     StartInject();
+                } else {
+                    // 用户手动点了卸载：本局不再自动重新注入，等下次重启游戏再自动注入
+                    g_skipAutoPid = g_pid;
                 }
             } else if (!inj::IsElevated() && r->message.find(L"管理员权限") != std::wstring::npos) {
                 handoff = RelaunchElevated();
             } else {
                 g_chainReload = false;
-                if (g_autoInject) {
-                    g_autoInject = false;
-                    SaveConfig();
-                    AppendLog(L"自动注入已暂停；处理完上面的问题后可重新勾选", LOG_WARN);
+                if (g_autoInject && !r->unload) {
+                    ++g_autoFailCount;
+                    if (g_autoFailCount >= 5) {
+                        g_skipAutoPid = g_pid;
+                        AppendLog(L"自动注入连续失败 5 次，已暂停对当前游戏进程的自动注入（重启游戏或手动点击注入可恢复）", LOG_WARN);
+                    } else {
+                        g_autoRetryAfter = GetTickCount() + 5000;
+                    }
                 }
             }
             delete r;
@@ -1591,13 +1616,40 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         RefreshStatus(true);
         return 0;
     }
-    case WM_CLOSE:
+    case WM_CLOSE: {
+        if (g_relaunching) {
+            DestroyWindow(h);
+            return 0;
+        }
+        if (g_closing) return 0;   // 正在卸载退出中，忽略重复点击
         if (g_busy) {
-            if (MessageBoxW(h, L"正在处理中，确定要退出吗？", kAppName,
+            if (MessageBoxW(h, L"正在处理中，确定要强制退出吗？", kAppName,
                             MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
                 return 0;
+            DestroyWindow(h);
+            return 0;
+        }
+        const DWORD pid = inj::FindGamePid();
+        const bool needUnload = pid && (g_loaded || g_http || inj::QueryModule(pid, inj::kDllName) == 1);
+        if (needUnload) {
+            g_closing = true;
+            g_chainReload = false;
+            g_pid = pid;
+            AppendLog(L"正在退出：自动取消注入并还原游戏内存…", LOG_INFO);
+            StartUnload();
+            return 0;
         }
         DestroyWindow(h);
+        return 0;
+    }
+    case WM_ENDSESSION:
+        if (w && !g_relaunching) {
+            const DWORD pid = inj::FindGamePid();
+            if (pid) {
+                std::wstring dummy;
+                inj::Unload(pid, inj::kDllName, dummy);
+            }
+        }
         return 0;
     case WM_DESTROY:
         g_running = false;
@@ -1733,10 +1785,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
             lastStatus = now;
             const bool pollHttp = (now - lastHttp) >= 3000;
             if (pollHttp) lastHttp = now;
-            if (!g_relaunching && !g_busy) {
+            if (!g_relaunching && !g_busy && !g_closing) {
                 RefreshStatus(pollHttp);
+                if (!g_pid) { g_skipAutoPid = 0; g_autoFailCount = 0; }
                 if (g_autoOnce && g_pid && !g_loaded) { g_autoOnce = false; StartInject(); }
-                else if (g_autoInject && g_pid && !g_loaded) StartInject();
+                else if (g_autoInject && g_pid && !g_loaded && g_pid != g_skipAutoPid &&
+                         now >= g_autoRetryAfter) {
+                    StartInject();
+                }
             }
         }
 
