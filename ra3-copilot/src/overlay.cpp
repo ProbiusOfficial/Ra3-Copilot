@@ -63,11 +63,12 @@ int   g_hookedCount = 0;
 // 链路：/unload → g_wantUnload → 渲染线程在 Present detour 内完成全部拆卸（DoUnload）
 //   → g_silent → 卸载线程等 g_inHook 归零 + 安全间隔 → MH_Uninitialize → FreeLibraryAndExitThread。
 // g_inHook 覆盖 6 个 d3d9 detour + 窗口过程：FreeLibrary 前必须为 0（无人还在 DLL 代码里）。
-volatile LONG g_wantUnload = 0;   // 1=已受理卸载请求
-volatile LONG g_unloading  = 0;   // 1=拆卸已开始（防重入；中止后不复位，不自动重试）
-volatile LONG g_silent     = 0;   // 1=渲染线程已完成拆卸并即将离开 DLL 代码路径
-volatile LONG g_inHook     = 0;   // 正执行 DLL 内 detour / 窗口过程的计数
-volatile LONG g_stopInput  = 0;   // 输入线程退出标志
+volatile LONG g_wantUnload  = 0;  // 1=已受理卸载请求
+volatile LONG g_unloading   = 0;  // 1=拆卸已开始（防重入；中止后不复位，不自动重试）
+volatile LONG g_silent      = 0;  // 1=立即静默：不再启动任何新渲染/逻辑（防 DXVK 多线程竞态）
+volatile LONG g_readyToFree = 0;  // 1=DoUnload 全部拆卸完毕，卸载线程可以等 g_inHook 归零并 FreeLibrary
+volatile LONG g_inHook      = 0;  // 正执行 DLL 内 detour / 窗口过程的计数
+volatile LONG g_stopInput   = 0;  // 输入线程退出标志
 
 // ---------- 渲染/输入遥测（/render）----------
 // 用途：面板画不出来时区分「Present 没命中 D3D / ImGui 没就绪 / 键没收到 / 失焦」四层。
@@ -1065,6 +1066,7 @@ void InstallRenderHooks() {
     }
     BootLog("MH_Initialize status=%d", mi);
     g_mhInited = true;
+    InstallCampaignHooks();
     if (g_boot.renderSteps < 2) return;
 
     BootStep(21, "render: d3d9 probe");
@@ -1151,10 +1153,10 @@ void InstallRenderHooks() {
 // 由渲染线程在 Present detour 内调用（全进程唯一「我们可控、且能证明此刻没有别人在 DLL 里」的时机）。
 // 任何一步失败 → 中止且不自动重试：现场保留可诊断，重新注入新 DLL 即恢复全部功能。
 DWORD WINAPI UnloadThread(LPVOID) {
-    while (!g_silent) Sleep(5);
-    // 等所有 detour / 窗口过程退出（单线程下早已为 0；多线程场景这是真正的护栏）
-    while (InterlockedCompareExchange(&g_inHook, 0, 0) != 0) Sleep(1);
-    Sleep(100);                          // 余量：让最后一个 detour 的收尾指令跑完
+    while (!InterlockedCompareExchange(&g_readyToFree, 0, 0)) Sleep(5);
+    // 等所有 detour / 窗口过程退出（单线程下早已为 0；DXVK/多线程场景这是真正的护栏）
+    for (int i = 0; i < 3000 && InterlockedCompareExchange(&g_inHook, 0, 0) != 0; ++i) Sleep(1);
+    Sleep(250);                          // 余量（Proton/Wine 调度稍慢）：让最后一个 detour 收尾指令跑完
     if (g_mhInited) MH_Uninitialize();   // 释放 MinHook 池（trampoline 已无人使用）
     if (g_hSelf) FreeLibraryAndExitThread(g_hSelf, 0);   // 不返回
     return 0;
@@ -1162,6 +1164,10 @@ DWORD WINAPI UnloadThread(LPVOID) {
 
 void DoUnload(IDirect3DDevice9* dev) {
     if (InterlockedExchange(&g_unloading, 1) != 0) return;
+    // 第一时间静默，阻止其它线程再进入 RenderOverlay / OverlayTick（DXVK 多线程关键护栏）
+    InterlockedExchange(&g_silent, 1);
+    for (int i = 0; i < 200 && InterlockedCompareExchange(&g_renderBusy, 0, 0) != 0; ++i) Sleep(5);
+
     AddLog(LOG_WARN, "[卸载] 受理（tid=%u）—— 开始停辅助线程", (unsigned)GetCurrentThreadId());
     (void)dev;
     bool ok = true;
@@ -1188,27 +1194,28 @@ void DoUnload(IDirect3DDevice9* dev) {
         g_objScanThread = nullptr;
     }
 
-    // 3) 还原窗口过程 + 崩溃过滤器（之后窗口消息与异常都不再进本 DLL）
+    // 3) 还原窗口过程 + 崩溃过滤器（保留 g_origWndProc 指针不置空，防止在途消息转发踩空指针）
     if (ok) {
         if (g_ov.wnd && g_origWndProc) {
             SetWindowLongPtrW(g_ov.wnd, GWLP_WNDPROC, (LONG_PTR)g_origWndProc);
-            g_origWndProc = nullptr;
         }
         SetUnhandledExceptionFilter(g_oldFilter);
     }
 
-    // 4) 释放 ImGui / d3d9 资源（此刻 device 有效，正是释放时机）
+    // 4) 释放 ImGui / d3d9 资源（仅在渲染线程且 device 有效时释放；兜底线程不跨线程碰 DX9）
     if (ok && g_ov.imguiReady) {
-        __try {
-            ImGui_ImplDX9_Shutdown();
-            ImGui_ImplWin32_Shutdown();
-            ImGui::DestroyContext();
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
         g_ov.imguiReady = false;
+        if (dev) {
+            __try {
+                ImGui_ImplDX9_Shutdown();
+                ImGui_ImplWin32_Shutdown();
+                ImGui::DestroyContext();
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
         g_ov.device = nullptr;
     }
 
-    // 5) 回写 20 个功能 hook（先验证、后拆 MinHook —— 不完全成功就保命中止）
+    // 5) 回写所有功能 hook 与独立静态补丁（先验证、后拆 MinHook —— 不完全成功就保命中止）
     if (ok) {
         const int back = RemoveHooks();
         if (back != g_hookSt.installed) {
@@ -1218,17 +1225,18 @@ void DoUnload(IDirect3DDevice9* dev) {
         }
     }
 
-    // 6) 拆全部 MinHook hook（site 字节还原；trampoline 留给卸载线程在静默后释放）
+    // 6) 一次性批量拆全部 MinHook hook（避免 Wine/Proton 下多次 SuspendThread 抖动）
     if (ok) {
-        for (int i = 0; i < g_hookedCount; ++i) MH_DisableHook(g_hookedTargets[i]);
-        AddLog(LOG_OK, "[卸载] hook 全部还原（功能 %d + MinHook %d）→ 静默，交给卸载线程",
+        CampaignCelestialShutdown();
+        if (g_mhInited) MH_DisableHook(MH_ALL_HOOKS);
+        AddLog(LOG_OK, "[卸载] hook 全部还原（功能 %d + MinHook %d）→ 交给卸载线程",
                g_hookSt.installed, g_hookedCount);
         HANDLE ut = CreateThread(nullptr, 0, UnloadThread, nullptr, 0, nullptr);
         if (!ut) {
             AddLog(LOG_ERR, "[卸载] 卸载线程创建失败 —— DLL 保持加载（hook 已拆）");
         } else {
             CloseHandle(ut);
-            InterlockedExchange(&g_silent, 1);
+            InterlockedExchange(&g_readyToFree, 1);
         }
     }
     if (!ok) AddLog(LOG_ERR, "[卸载] 中止：本实例保持加载，重新注入新 DLL 可恢复功能");
@@ -1255,6 +1263,7 @@ static HRESULT STDMETHODCALLTYPE HookBeginSceneBody(IDirect3DDevice9* dev) {
                 if (InterlockedCompareExchange(&g_telemDriver, 1, 0) == 0)
                     AddLog(LOG_INFO, "[渲染] 每帧逻辑挂 BeginScene，绘制挂 EndScene");
                 OverlayTick();
+                CampaignCelestialTick();
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&g_telemDevExcept); }
     }
@@ -2303,6 +2312,36 @@ void PanelProtocol() {
             ImGui::SetTooltip("跨阵营注入的协议技能不再要求场上存在该阵营的建造场\n"
                               "原理：把「玩家建筑列表谓词」(0x83B740) 的未命中分支改成恒真\n"
                               "注意：同一谓词也用于建造前置，可能一并放开");
+    }
+
+    ImGui::Separator();
+    // ---- 战役神州协议（纯内存，零文件修改）----
+    {
+        bool cc = GetCampaignCelestial();
+        if (ImGui::Checkbox("战役神州协议（保护日冕魔法书 + 24格UI）", &cc)) {
+            SetCampaignCelestial(cc);
+            AddLog(LOG_OK, "[战役神州] 魔法书与日冕UI保护已%s（进关/重开生效，零文件修改）",
+                   cc ? "开启" : "关闭");
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("纯内存拦截官方战役地图用2008原版魔法书覆盖日冕完整魔法书，\n"
+                              "并拦截 OnUIChecker 将 Data/Aptui/*.version 写回 default。\n"
+                              "完全不改 .lyi / .big，卸载软件即还原。");
+        ImGui::SameLine();
+        if (ImGui::Button("切换神州协议树")) {
+            CampaignCelestialApplyAsync();
+            AddLog(LOG_INFO, "[战役神州] 已异步投递切换神州协议树（建议在首次打开购买界面前执行）");
+        }
+        bool at = GetCampaignAutoTree();
+        if (ImGui::Checkbox("进战役自动切神州协议树（首开购买界面即生效）", &at)) {
+            SetCampaignAutoTree(at);
+            AddLog(LOG_OK, "[战役神州] 进战役自动切神州协议树已%s", at ? "开启" : "关闭");
+        }
+        const uint32_t cs = CurrentSpellBookCommandSet();
+        if (cs == 0xB8C4B0E3U)
+            ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.55f, 1.0f), "魔法书状态：日冕完整版（支持全部神州与抽卡侧边栏）");
+        else if (cs == 0xDFE43411U)
+            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.30f, 1.0f), "魔法书状态：原版战役版（勾选上方保护后退出回主菜单再进关生效）");
     }
 
     ImGui::Separator();
@@ -3395,9 +3434,26 @@ void OverlayRenderTelemetry(char* out, int n) {
                 (int)g_wantUnload, (int)g_unloading, (int)g_silent);
 }
 
+// 兜底卸载线程：若游戏最小化/尚未进渲染帧导致 1.5s 内 BeginScene 未触发，直接拆卸避免卸载超时。
+static DWORD WINAPI UnloadFallbackThread(LPVOID) {
+    const int waitMs = (g_hookedCount == 0) ? 150 : 1500;
+    for (int waited = 0; waited < waitMs; waited += 50) {
+        if (InterlockedCompareExchange(&g_unloading, 0, 0) != 0) return 0;
+        Sleep(50);
+    }
+    if (InterlockedCompareExchange(&g_unloading, 0, 0) == 0) {
+        __try { DoUnload(nullptr); }
+        __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return 0;
+}
+
 // ===================== 对外：召唤 / 空投 =====================
 void RequestUnload() {
-    InterlockedExchange(&g_wantUnload, 1);   // 由渲染线程在下一个 Present 内执行
+    if (InterlockedExchange(&g_wantUnload, 1) == 0) {
+        HANDLE t = CreateThread(nullptr, 0, UnloadFallbackThread, nullptr, 0, nullptr);
+        if (t) CloseHandle(t);
+    }
 }
 
 void OverlayLogLine(int kind, const char* text) { AddLog(kind, "%s", text); }

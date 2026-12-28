@@ -153,12 +153,52 @@ int BuildSnapshot(char* buf, int n, bool enemyOnly) {
     return w;
 }
 
-// ---- RE 小工具（安全访问，SEH 包裹）----
+// ---- RE 小工具（安全访问：先 VirtualQuery 校验页属性，再 SEH 兜底；Linux/clang 无 SEH 同样不崩）----
+bool IsMemReadable(uintptr_t at, size_t n) {
+    if (at < 0x10000 || n == 0 || at + n < at) return false;
+    uintptr_t cur = at;
+    const uintptr_t end = at + n;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        const DWORD p = mbi.Protect & 0xFF;
+        if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+        if (p != PAGE_READONLY && p != PAGE_READWRITE && p != PAGE_WRITECOPY &&
+            p != PAGE_EXECUTE_READ && p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY)
+            return false;
+        const uintptr_t regEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regEnd <= cur) return false;
+        cur = regEnd;
+    }
+    return true;
+}
+bool IsMemWritable(uintptr_t at, size_t n) {
+    if (at < 0x10000 || n == 0 || at + n < at) return false;
+    uintptr_t cur = at;
+    const uintptr_t end = at + n;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        const DWORD p = mbi.Protect & 0xFF;
+        if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+        if (p != PAGE_READWRITE && p != PAGE_WRITECOPY &&
+            p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY)
+            return false;
+        const uintptr_t regEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regEnd <= cur) return false;
+        cur = regEnd;
+    }
+    return true;
+}
 bool RdBytes(uintptr_t at, void* dst, size_t n) {
+    if (!IsMemReadable(at, n)) return false;
     __try { memcpy(dst, reinterpret_cast<const void*>(at), n); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool WrDword(uintptr_t at, uint32_t v) {
+    if (!IsMemWritable(at, sizeof(uint32_t))) return false;
     __try { *reinterpret_cast<uint32_t*>(at) = v; return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -1084,6 +1124,36 @@ void Handle(SOCKET c, char* req) {
         return;
     }
     // ---- 只读 RE：/read ----
+    if (strcmp(path, "/campaign") == 0) {
+        // 战役神州协议：?on=1|0 开关保护，?act=apply 一键切神州协议树，不带参返回状态
+        char act[32] = { 0 }, onv[16] = { 0 }, msg[512] = { 0 };
+        if (GetParam(query, "on", onv, sizeof(onv))) {
+            ra3::SetCampaignCelestial(atoi(onv) != 0);
+        }
+        if (GetParam(query, "act", act, sizeof(act)) && strcmp(act, "apply") == 0) {
+            ra3::CampaignCelestialApply(msg, sizeof(msg));
+        } else {
+            ra3::CampaignCelestialStatus(msg, sizeof(msg));
+        }
+        int w = _snprintf_s(out, sizeof(out), _TRUNCATE, "%s\n", msg);
+        HttpSend(c, out, w);
+        return;
+    }
+    if (strcmp(path, "/luaglobal") == 0) {
+        // 保护调用或探测 Lua 全局函数：?fn=toggleUI&a1=_cor[&a2=..&a3=..&inspect=1]
+        char raw[128], fnName[128] = { 0 }, a1[128] = { 0 }, a2[128] = { 0 }, a3[128] = { 0 };
+        if (GetParam(query, "fn", raw, sizeof(raw))) URLDecode(raw, fnName, sizeof(fnName));
+        if (GetParam(query, "a1", raw, sizeof(raw))) URLDecode(raw, a1, sizeof(a1));
+        if (GetParam(query, "a2", raw, sizeof(raw))) URLDecode(raw, a2, sizeof(a2));
+        if (GetParam(query, "a3", raw, sizeof(raw))) URLDecode(raw, a3, sizeof(a3));
+        const bool inspect = GetParamInt(query, "inspect", 0) != 0;
+        char msg[512] = { 0 };
+        ra3::LuaCallGlobal(fnName, a1[0] ? a1 : nullptr, a2[0] ? a2 : nullptr,
+                           a3[0] ? a3 : nullptr, inspect, msg, sizeof(msg));
+        int w = _snprintf_s(out, sizeof(out), _TRUNCATE, "%s\n", msg);
+        HttpSend(c, out, w);
+        return;
+    }
     if (strcmp(path, "/read") == 0 || strcmp(path, "/hex") == 0) {
         char ab[32] = { 0 };
         GetParam(query, "addr", ab, sizeof(ab));
