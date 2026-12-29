@@ -134,7 +134,7 @@ jobs:
             '',
             '**适配基线**：`ra3_1.12.game` v1.12.3444.25830（32 位，日冕 Mod），零售版与 Steam TUC 版均可，构建由启动器判定或手动指定。注入前执行 AOB 字节级校验，不符拒绝挂载。',
             '',
-            '**产物**：Windows 单文件启动器（`-win-x86.exe`）、Windows 完整包（`-win-x86.zip`）、Linux / Steam Proton 包（`-linux-proton.tar.gz`，解压到游戏根目录后用 `ra3copilot.sh inject` 注入）。',
+            '**产物**：Windows 单文件启动器（`-win-x86.exe`）、Windows 完整包（`-win-x86.zip`）、Linux / Steam Proton 包（`-linux-proton.tar.gz`，解压到任意独立目录后运行 `./ra3copilot.sh`，不碰游戏目录）。',
             '',
             '**使用**：进入对局 → 双击 `Ra3Copilot.exe`（单文件版文件名带版本号，内容相同）→ 「注入」→ 游戏内按呼出键（默认 `F12`）呼出面板。功能按资源 / 战斗 / 建造 / 单位 / 召唤 / 协议 / 战场感知分组。呼出键、全部功能热键、J 键预设增援的单位与数量，都在启动器「设置」里改，改完 1 秒内生效、不用重注入。注入即常驻监听 `127.0.0.1:17832`。',
             '',
@@ -221,15 +221,16 @@ jobs:
           printf '%s\n' \
             'Ra3-Copilot — Linux / Steam Proton' \
             '' \
-            '把本包解压到游戏根目录（含 Data/ 的 Red Alert 3 文件夹），得到 Ra3Copilot-win/ 与 ra3copilot.sh。' \
+            '把本包解压到任意独立目录（如 ~/.local/share/ra3-copilot/），不要放到游戏目录内（保证零残留）。' \
             '' \
-            '  ./ra3copilot.sh inject     注入（先启动游戏并进入对局）' \
-            '  ./ra3copilot.sh unload     卸载' \
-            '  ./ra3copilot.sh status     只看游戏进程' \
+            '  ./ra3copilot.sh            常驻监听：检测到游戏自动注入，关闭脚本自动卸载' \
+            '  ./ra3copilot.sh inject     单次注入' \
+            '  ./ra3copilot.sh unload     单次卸载' \
+            '  ./ra3copilot.sh status     查看游戏进程与注入状态' \
             '  ./ra3copilot.sh ping       查 127.0.0.1:17832 接口' \
             '' \
-            'Steam 启动项可写成：  "/path/to/Red Alert 3/ra3copilot.sh" launch %command%' \
-            '脚本等游戏进程出现后自动注入，日志在 Ra3Copilot-win/inject-launch.log。' \
+            'Steam 启动项也可用：  "/path/to/ra3copilot.sh" launch %command%' \
+            '日志落在 ~/.local/state/ra3-copilot/，不会向游戏目录写入任何文件。' \
             '' \
             'Ra3Copilot-win/ra3copilot.dll 由 llvm-mingw 交叉编译，配合同目录的 injector.exe' \
             '在游戏所在的 Proton 前缀里注入；不要换成 Windows 版 DLL。' \

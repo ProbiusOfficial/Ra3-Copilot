@@ -1,6 +1,7 @@
 // protocol.cpp - 秘密协议：协议点 / 全协议 / 授予（实验）
 #include "protocol.h"
 #include "features.h"
+#include "overlay.h"     // GameMainTid/CallOnGameThread：Lua 动作要回主线程执行
 #include "hook.h"        // IsSteamBuild：按构建取 RVA
 
 // ---- 引擎侧全局（两个构建的绝对地址不同，这里是 VA 不是 RVA）----
@@ -15,11 +16,14 @@
 // Steam 版整段 +0x20：四个函数的入口字节在 Steam 版唯一命中，偏移完全一致
 // （gettop 0xA3D0→0xA3F0、settop 0xA3E0→0xA400、pushstr 0xA980→0xA9A0、tostring 0xA5D0→0xA5F0，
 //  连 jl 的相对位移都相同）。用错会让压栈/取栈乱写内存 —— 表现为参数串首字符被改写、调用抛异常。
-#define LUA_GETTOP  (::ra3::IsSteamBuild() ? 0x00A3F0U : 0x00A3D0U)
-#define LUA_SETTOP  (::ra3::IsSteamBuild() ? 0x00A400U : 0x00A3E0U)
-#define LUA_PUSHSTR (::ra3::IsSteamBuild() ? 0x00A9A0U : 0x00A980U)
-#define LUA_TOSTR   (::ra3::IsSteamBuild() ? 0x00A5F0U : 0x00A5D0U)
-#define LUA_TYPE    (::ra3::IsSteamBuild() ? 0x00A540U : 0x00A520U)
+#define LUA_GETTOP    (::ra3::IsSteamBuild() ? 0x00A3F0U : 0x00A3D0U)
+#define LUA_SETTOP    (::ra3::IsSteamBuild() ? 0x00A400U : 0x00A3E0U)
+#define LUA_PUSHNUM   (::ra3::IsSteamBuild() ? 0x00A930U : 0x00A910U)
+#define LUA_PUSHSTR   (::ra3::IsSteamBuild() ? 0x00A9A0U : 0x00A980U)
+#define LUA_GETGLOBAL (::ra3::IsSteamBuild() ? 0x00AA70U : 0x00AA50U)
+#define LUA_TOSTR     (::ra3::IsSteamBuild() ? 0x00A5F0U : 0x00A5D0U)
+#define LUA_TYPE      (::ra3::IsSteamBuild() ? 0x00A540U : 0x00A520U)
+#define LUA_CALL      0x003E30U   // 零售实测保护调用 lua_call(L, nargs, nresults)；调用前校验首 4 字节
 
 // Upgrade 注册表查询 / team 侧函数（入口 20 字节在两版唯一命中）
 #define G_UPG_LOOKUP (::ra3::IsSteamBuild() ? 0x00186CF0U : 0x001456F0U)
@@ -42,17 +46,36 @@ const char* g_lastErr = "";
 
 uintptr_t GameBase() { return reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr)); }
 
+bool IsMemOk(uintptr_t at, size_t n, bool write) {
+    if (at < 0x10000 || n == 0 || at + n < at) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<LPCVOID>(at), &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    const uintptr_t regEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (at + n > regEnd) return false;
+    const DWORD p = mbi.Protect & 0xFF;
+    if (write) {
+        return p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
+               p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+    }
+    return p == PAGE_READONLY || p == PAGE_READWRITE || p == PAGE_WRITECOPY ||
+           p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE || p == PAGE_EXECUTE_WRITECOPY;
+}
+
 bool Rd32(uintptr_t at, uint32_t& v) {
+    if (!IsMemOk(at, 4, false)) return false;
     __try { v = *reinterpret_cast<uint32_t*>(at); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 bool Wr32(uintptr_t at, uint32_t v) {
+    if (!IsMemOk(at, 4, true)) return false;
     __try { *reinterpret_cast<uint32_t*>(at) = v; return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
 bool WrF32(uintptr_t at, float v) {
+    if (!IsMemOk(at, 4, true)) return false;
     __try { *reinterpret_cast<float*>(at) = v; return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -250,6 +273,479 @@ static uint32_t SageHash(const char* s) {
 } // namespace
 
 
+// 保护调用 Lua 全局表 _G 中的函数（在游戏主线程执行）。
+// 先校验入口 4 字节防误跳；支持 inspectOnly 只探测类型与闭包地址。
+struct LuaGlobalReq {
+    const char* fn;
+    const char* a[3];
+    bool inspectOnly;
+    char* out;
+    size_t outsz;
+    int ret;
+};
+
+static bool CheckBytes4(uintptr_t addr, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+    uint32_t v = 0;
+    if (!Rd32(addr, v)) return false;
+    const uint32_t want = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
+    return v == want;
+}
+
+static int LuaCallGlobalOnMain(const char* fnName, const char* a1, const char* a2, const char* a3,
+                               bool inspectOnly, char* out, size_t outsz) {
+    if (!fnName || !fnName[0]) {
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "fn 为空");
+        return -1;
+    }
+    const uintptr_t L = LuaState();
+    if (!L) {
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "lua_State 不可用（先进对局）");
+        return -1;
+    }
+    const uintptr_t base = GameBase();
+    const uintptr_t addrGetGlobal = base + LUA_GETGLOBAL;
+    const uintptr_t addrPushNum   = base + LUA_PUSHNUM;
+    const uintptr_t addrCall      = base + LUA_CALL;
+    if (!CheckBytes4(addrGetGlobal, 0x8B, 0x44, 0x24, 0x08)) {
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "lua_getglobal 字节校验失败（构建不匹配）");
+        return -1;
+    }
+    if (!inspectOnly && !CheckBytes4(addrCall, 0x83, 0xEC, 0x08, 0x8B)) {
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "lua_call 字节校验失败（构建不匹配）");
+        return -1;
+    }
+
+    typedef int         (__cdecl* Top_t)(uintptr_t);
+    typedef void        (__cdecl* SetTop_t)(uintptr_t, int);
+    typedef int         (__cdecl* Type_t)(uintptr_t, int);
+    typedef void        (__cdecl* GetGlobal_t)(uintptr_t, const char*);
+    typedef void        (__cdecl* PushStr_t)(uintptr_t, const char*);
+    typedef void        (__cdecl* PushNum_t)(uintptr_t, double);
+    typedef const char* (__cdecl* ToStr_t)(uintptr_t, int);
+    typedef int         (__cdecl* Call_t)(uintptr_t, int, int);
+
+    Top_t       gettop    = reinterpret_cast<Top_t>(base + LUA_GETTOP);
+    SetTop_t    settop    = reinterpret_cast<SetTop_t>(base + LUA_SETTOP);
+    Type_t      ltype     = reinterpret_cast<Type_t>(base + LUA_TYPE);
+    GetGlobal_t getglobal = reinterpret_cast<GetGlobal_t>(addrGetGlobal);
+    PushStr_t   pushstr   = reinterpret_cast<PushStr_t>(base + LUA_PUSHSTR);
+    PushNum_t   pushnum   = reinterpret_cast<PushNum_t>(addrPushNum);
+    ToStr_t     tostr     = reinterpret_cast<ToStr_t>(base + LUA_TOSTR);
+    Call_t      lcall     = reinterpret_cast<Call_t>(addrCall);
+
+    if (gettop(L) != 0) {
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "Lua 栈非空（top=%d），已跳过", gettop(L));
+        return -1;
+    }
+
+    int status = -1;
+    __try {
+        getglobal(L, fnName);
+        const int t = ltype(L, -1);
+        uint32_t topPtr = 0, slotTag = 0, slotVal = 0, clIsC = 0, clFn = 0;
+        if (Rd32(L, topPtr) && topPtr >= 0x10010) {
+            Rd32(topPtr - 16, slotTag);
+            Rd32(topPtr - 8,  slotVal);
+            if (slotVal >= 0x10000) {
+                // Lua 4.0 Closure: { Closure* next@0, Closure* mark@4, short isC@8, short nupvalues@10, union { CFunction c; Proto* l; } f@12 }
+                Rd32(slotVal + 8,  clIsC);
+                Rd32(slotVal + 12, clFn);
+            }
+        }
+        if (inspectOnly) {
+            settop(L, 0);
+            if (out && outsz) {
+                _snprintf_s(out, outsz, _TRUNCATE,
+                            "inspect %s: type=%d tag=%u val=0x%08X isC=%u fn=0x%08X",
+                            fnName, t, slotTag, slotVal, (clIsC & 0xFFFFu), clFn);
+            }
+            return (t > 1) ? 0 : 1;
+        }
+        if (t <= 1) {
+            settop(L, 0);
+            if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "全局 '%s' 不存在（type=%d）", fnName, t);
+            return -1;
+        }
+        SetScriptContext();   // 尽力设好当前玩家上下文
+        const char* args[3] = { a1, a2, a3 };
+        int nargs = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (!args[i] || !args[i][0]) continue;
+            if (args[i][0] == '#' && CheckBytes4(addrPushNum, 0xDD, 0x44, 0x24, 0x08)) {
+                pushnum(L, strtod(args[i] + 1, nullptr));
+            } else {
+                pushstr(L, args[i]);
+            }
+            ++nargs;
+        }
+        status = lcall(L, nargs, 1);
+        const char* rstr = nullptr;
+        if (status == 0 && gettop(L) > 0 && ltype(L, -1) == 3) {
+            rstr = tostr(L, -1);
+        }
+        settop(L, 0);
+        if (out && outsz) {
+            if (rstr) _snprintf_s(out, outsz, _TRUNCATE, "luaglobal %s(%d args) status=%d cl=0x%08X fn=0x%08X ret=\"%s\"",
+                                  fnName, nargs, status, slotVal, clFn, rstr);
+            else      _snprintf_s(out, outsz, _TRUNCATE, "luaglobal %s(%d args) status=%d cl=0x%08X fn=0x%08X",
+                                  fnName, nargs, status, slotVal, clFn);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        __try { settop(L, 0); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "luaglobal %s 调用异常", fnName);
+        return -1;
+    }
+    return status;
+}
+
+static int LuaGlobalOnMainThunk(void* p) {
+    LuaGlobalReq* r = static_cast<LuaGlobalReq*>(p);
+    r->ret = LuaCallGlobalOnMain(r->fn, r->a[0], r->a[1], r->a[2], r->inspectOnly, r->out, r->outsz);
+    return 0;
+}
+
+int LuaCallGlobal(const char* fnName, const char* a1, const char* a2, const char* a3,
+                  bool inspectOnly, char* out, size_t outsz) {
+    if (!fnName || !fnName[0]) {
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "fn 为空");
+        return -1;
+    }
+    LuaGlobalReq req = { fnName, { a1, a2, a3 }, inspectOnly, out, outsz, -1 };
+    intptr_t thunkRet = 0;
+    if (!CallOnGameThread(&LuaGlobalOnMainThunk, &req, &thunkRet, 3000)) {
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "主线程投递超时（请先切回游戏窗口）");
+        return -1;
+    }
+    return req.ret;
+}
+
+// ============================================================================
+// 战役神州协议（纯内存、零文件修改）
+//
+// 根因（2026-12-28 实机 + 二进制逆向确认）：
+//   官方战役地图 map.manifest 内打包了 2008 原版 GameObject:PlayerSpellBook
+//   (CommandSet=0xDFE43411, 仅 44 个原版技能)，加载地图时调用
+//   ThingTemplateFactory::overrideTemplate (零售 VA 0x007ED6D0) 原地覆写
+//   日冕 mod.manifest 加载的完整 PlayerSpellBook (CommandSet=0xB8C4B0E3, 76 技能)。
+//   拦截此次覆写 + 在内存里把 Data/Aptui/*.version 重定向为 "_cor"，即可零磁盘修改打通。
+// ============================================================================
+namespace {
+
+constexpr uint32_t kTypeGameObject   = 0x942FFF2DU;
+constexpr uint32_t kInstSpellBook    = 0x0018D55DU;
+constexpr uint32_t kCsCoronaSpellBk  = 0xB8C4B0E3U;  // PlayerSpellBookCommandSetCorona
+constexpr uint32_t kRvaThingOverride = 0x003ED6D0U;  // 零售 VA 0x007ED6D0
+constexpr uint32_t kRvaWriteSearch   = 0x000763E0U;  // RA3LuaBridge.dll WriteFileAtSearchPath
+
+volatile LONG g_campEnabled        = 1;     // 默认开启：进战役即保护日冕魔法书
+volatile LONG g_campAutoTree       = 1;     // 进战役/读档自动切神州协议树（必须在首次打开购买界面前执行）
+volatile LONG g_campOverrideHooked = 0;
+volatile LONG g_campWriteHooked    = 0;
+volatile LONG g_campBlockCount     = 0;     // 拦截战役覆写 PlayerSpellBook 次数
+volatile LONG g_campUiRedirCount   = 0;     // 内存重定向 Data/Aptui/*.version 次数
+volatile LONG g_campApplyBusy      = 0;     // 异步 apply 防重入
+uintptr_t     g_campLastLuaState   = 0;     // 已自动应用过的 lua_State（每局/读档会换新指针）
+DWORD         g_campSeenLuaTick    = 0;     // 首次见到新 lua_State 的时间戳（延后 1.2s 等玩家/脚本就绪）
+
+typedef void (__stdcall* ThingOverride_t)(void* newData, void* existingTpl, void* a3);
+typedef int  (__cdecl*   LuaCFn_t)(uintptr_t L);
+
+ThingOverride_t g_origThingOverride = nullptr;
+LuaCFn_t        g_origWriteSearch   = nullptr;
+
+void __stdcall HookThingOverride(void* newData, void* existingTpl, void* a3) {
+    if (InterlockedCompareExchange(&g_campEnabled, 0, 0) != 0 && newData && existingTpl) {
+        uint32_t idHdrPtr = 0, tid = 0, iid = 0;
+        if (Rd32(reinterpret_cast<uintptr_t>(newData), idHdrPtr) &&
+            Rd32(idHdrPtr, tid) && Rd32(idHdrPtr + 4, iid) &&
+            tid == kTypeGameObject && iid == kInstSpellBook) {
+            uint32_t newCs = 0, oldDataPtr = 0, oldCs = 0;
+            Rd32(reinterpret_cast<uintptr_t>(newData) + 0x94, newCs);
+            if (Rd32(reinterpret_cast<uintptr_t>(existingTpl) + 0x14, oldDataPtr) && oldDataPtr)
+                Rd32(oldDataPtr + 0x94, oldCs);
+            // 若现有魔法书已是日冕完整版（B8C4B0E3），且战役地图正试图降级成原版（如 DFE43411），拦截之！
+            if (oldCs == kCsCoronaSpellBk && newCs != kCsCoronaSpellBk) {
+                InterlockedIncrement(&g_campBlockCount);
+                return;
+            }
+        }
+    }
+    if (g_origThingOverride) g_origThingOverride(newData, existingTpl, a3);
+}
+
+static bool EndsWithNoCase(const char* s, const char* suf) {
+    if (!s || !suf) return false;
+    const size_t n = strlen(s), m = strlen(suf);
+    if (n < m) return false;
+    return _stricmp(s + n - m, suf) == 0;
+}
+
+static bool StartsWithNoCase(const char* s, const char* pre) {
+    if (!s || !pre) return false;
+    const size_t m = strlen(pre);
+    return _strnicmp(s, pre, m) == 0;
+}
+
+int __cdecl HookWriteFileAtSearchPath(uintptr_t L) {
+    if (InterlockedCompareExchange(&g_campEnabled, 0, 0) != 0 && L) {
+        const uintptr_t base = GameBase();
+        typedef int         (__cdecl* Top_t)(uintptr_t);
+        typedef void        (__cdecl* SetTop_t)(uintptr_t, int);
+        typedef const char* (__cdecl* ToStr_t)(uintptr_t, int);
+        typedef void        (__cdecl* PushStr_t)(uintptr_t, const char*);
+        Top_t     gettop  = reinterpret_cast<Top_t>(base + LUA_GETTOP);
+        SetTop_t  settop  = reinterpret_cast<SetTop_t>(base + LUA_SETTOP);
+        ToStr_t   tostr   = reinterpret_cast<ToStr_t>(base + LUA_TOSTR);
+        PushStr_t pushstr = reinterpret_cast<PushStr_t>(base + LUA_PUSHSTR);
+        if (gettop(L) >= 2) {
+            const char* p = tostr(L, 1);
+            const char* v = tostr(L, 2);
+            if (p && v &&
+                (StartsWithNoCase(p, "Data/Aptui/") || StartsWithNoCase(p, "Data\\Aptui\\")) &&
+                EndsWithNoCase(p, ".version") &&
+                strcmp(v, "_cor") != 0) {
+                settop(L, 1);
+                pushstr(L, "_cor");
+                InterlockedIncrement(&g_campUiRedirCount);
+            }
+        }
+    }
+    return g_origWriteSearch ? g_origWriteSearch(L) : 0;
+}
+
+void TryHookWriteFileFromLua(uintptr_t L) {
+    if (InterlockedCompareExchange(&g_campWriteHooked, 0, 0) != 0 || !L) return;
+    const uintptr_t base = GameBase();
+    const uintptr_t addrGetGlobal = base + LUA_GETGLOBAL;
+    if (!CheckBytes4(addrGetGlobal, 0x8B, 0x44, 0x24, 0x08)) return;
+    typedef int  (__cdecl* Top_t)(uintptr_t);
+    typedef void (__cdecl* SetTop_t)(uintptr_t, int);
+    typedef int  (__cdecl* Type_t)(uintptr_t, int);
+    typedef void (__cdecl* GetGlobal_t)(uintptr_t, const char*);
+    Top_t       gettop    = reinterpret_cast<Top_t>(base + LUA_GETTOP);
+    SetTop_t    settop    = reinterpret_cast<SetTop_t>(base + LUA_SETTOP);
+    Type_t      ltype     = reinterpret_cast<Type_t>(base + LUA_TYPE);
+    GetGlobal_t getglobal = reinterpret_cast<GetGlobal_t>(addrGetGlobal);
+    if (gettop(L) != 0) return;
+    getglobal(L, "WriteFileAtSearchPath");
+    uint32_t topPtr = 0, clPtr = 0, fnPtr = 0;
+    if (ltype(L, -1) == 5 && Rd32(L, topPtr) && topPtr >= 0x10010 &&
+        Rd32(topPtr - 8, clPtr) && Rd32(clPtr, fnPtr) && fnPtr >= 0x10000000) {
+        if (MH_CreateHook(reinterpret_cast<void*>(fnPtr),
+                          reinterpret_cast<void*>(&HookWriteFileAtSearchPath),
+                          reinterpret_cast<void**>(&g_origWriteSearch)) == MH_OK &&
+            MH_EnableHook(reinterpret_cast<void*>(fnPtr)) == MH_OK) {
+            InterlockedExchange(&g_campWriteHooked, 1);
+        }
+    }
+    settop(L, 0);
+}
+
+// 纯只读遍历 Layer 0/1 (0xCD7B5C / 0xCD7B94) 查当前 PlayerSpellBook 的 CommandSet 哈希
+uint32_t ReadCurrentSpellBookCs() {
+    if (IsSteamBuild()) return 0;
+    auto rbFind = [](uint32_t root, uint32_t key, uint32_t* outNode) -> uint32_t {
+        uint32_t cur = root, best = 0;
+        for (int s = 0; s < 64 && cur >= 0x10000; ++s) {
+            uint32_t r = 0, l = 0, k = 0;
+            if (!Rd32(cur, r) || !Rd32(cur + 4, l) || !Rd32(cur + 0x10, k)) break;
+            if (k >= key) { best = cur; cur = l; }
+            else          { cur = r; }
+        }
+        if (best) {
+            uint32_t k = 0, v = 0;
+            if (Rd32(best + 0x10, k) && k == key && Rd32(best + 0x14, v)) {
+                if (outNode) *outNode = best;
+                return v;
+            }
+        }
+        return 0;
+    };
+    const uint32_t layers[2] = { 0x00CD7B5CU, 0x00CD7B94U };
+    for (uint32_t layer : layers) {
+        uint32_t outerRoot = 0, typeNode = 0;
+        if (!Rd32(layer + 0x0C, outerRoot)) continue;
+        rbFind(outerRoot, kTypeGameObject, &typeNode);
+        if (!typeNode) continue;
+        uint32_t innerRoot = 0;
+        if (!Rd32(typeNode + 0x14 + 0x60, innerRoot)) continue;
+        uint32_t tpl = rbFind(innerRoot, kInstSpellBook, nullptr);
+        if (tpl >= 0x10000) {
+            uint32_t dataPtr = 0, cs = 0;
+            if (Rd32(tpl + 0x14, dataPtr) && dataPtr >= 0x10000 && Rd32(dataPtr + 0x94, cs))
+                return cs;
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+void InstallCampaignHooks() {
+    // 1) Hook ThingTemplateFactory::overrideTemplate (零售 VA 0x007ED6D0)
+    if (!IsSteamBuild() && InterlockedCompareExchange(&g_campOverrideHooked, 0, 0) == 0) {
+        const uintptr_t site = GameBase() + kRvaThingOverride;
+        // AOB 校验前 9 字节：83 EC 10 8B 0D 58 6C CE 00
+        uint32_t w0 = 0, w1 = 0;
+        if (Rd32(site, w0) && Rd32(site + 4, w1) &&
+            w0 == 0x8B10EC83U && w1 == 0xCE6C580DU) {
+            if (MH_CreateHook(reinterpret_cast<void*>(site),
+                              reinterpret_cast<void*>(&HookThingOverride),
+                              reinterpret_cast<void**>(&g_origThingOverride)) == MH_OK &&
+                MH_EnableHook(reinterpret_cast<void*>(site)) == MH_OK) {
+                InterlockedExchange(&g_campOverrideHooked, 1);
+            }
+        }
+    }
+    // 2) Hook RA3LuaBridge.dll WriteFileAtSearchPath（静态 AOB 尝试；若新版 RVA 变动则由 Apply 时从 Lua _G 动态挂钩）
+    if (InterlockedCompareExchange(&g_campWriteHooked, 0, 0) == 0) {
+        HMODULE hBridge = GetModuleHandleA("RA3LuaBridge.dll");
+        if (hBridge) {
+            const uintptr_t site = reinterpret_cast<uintptr_t>(hBridge) + kRvaWriteSearch;
+            uint32_t w0 = 0, w1 = 0;
+            if (Rd32(site, w0) && Rd32(site + 4, w1) &&
+                w0 == 0xFFEC8B55U && (w1 & 0x00FFFFFFU) == 0x00E80875U) {
+                if (MH_CreateHook(reinterpret_cast<void*>(site),
+                                  reinterpret_cast<void*>(&HookWriteFileAtSearchPath),
+                                  reinterpret_cast<void**>(&g_origWriteSearch)) == MH_OK &&
+                    MH_EnableHook(reinterpret_cast<void*>(site)) == MH_OK) {
+                    InterlockedExchange(&g_campWriteHooked, 1);
+                }
+            }
+        }
+    }
+}
+
+void CampaignCelestialShutdown() {
+    InterlockedExchange(&g_campEnabled, 0);
+    InterlockedExchange(&g_campAutoTree, 0);
+}
+
+void SetCampaignCelestial(bool on) {
+    InterlockedExchange(&g_campEnabled, on ? 1 : 0);
+}
+
+bool GetCampaignCelestial() {
+    return InterlockedCompareExchange(&g_campEnabled, 0, 0) != 0;
+}
+
+void SetCampaignAutoTree(bool on) {
+    InterlockedExchange(&g_campAutoTree, on ? 1 : 0);
+}
+
+bool GetCampaignAutoTree() {
+    return InterlockedCompareExchange(&g_campAutoTree, 0, 0) != 0;
+}
+
+static DWORD WINAPI CampaignApplyWorker(LPVOID) {
+    char msg[256] = { 0 };
+    const int r = CampaignCelestialApply(msg, sizeof(msg));
+    OverlayLogLine(r == 0 ? 1 : 2, msg);
+    InterlockedExchange(&g_campApplyBusy, 0);
+    return 0;
+}
+
+void CampaignCelestialApplyAsync() {
+    if (InterlockedCompareExchange(&g_campApplyBusy, 1, 0) != 0) return;
+    HANDLE t = CreateThread(nullptr, 0, CampaignApplyWorker, nullptr, 0, nullptr);
+    if (t) CloseHandle(t);
+    else   InterlockedExchange(&g_campApplyBusy, 0);
+}
+
+void CampaignCelestialTick() {
+    if (!GetCampaignCelestial() || !GetCampaignAutoTree()) return;
+    // 只在当前魔法书已是日冕完整版且刚拦截过战役覆写（或当前确实进了对局）时自动切协议树
+    const uintptr_t L = LuaState();
+    if (!L) {
+        g_campLastLuaState = 0;
+        g_campSeenLuaTick = 0;
+        return;
+    }
+    if (L == g_campLastLuaState) return;
+    // 只有本次进关实际拦下了战役覆写（blocked > 0），才自动把协议树切到神州，避免误伤普通遭遇战！
+    if (InterlockedCompareExchange(&g_campBlockCount, 0, 0) <= 0) return;
+    if (!PlayerObj()) return;
+    const DWORD now = GetTickCount();
+    if (g_campSeenLuaTick == 0) {
+        g_campSeenLuaTick = now;
+        return;
+    }
+    if (now - g_campSeenLuaTick < 1200) return;
+    g_campLastLuaState = L;
+    g_campSeenLuaTick = 0;
+    CampaignCelestialApplyAsync();
+}
+
+uint32_t CurrentSpellBookCommandSet() {
+    return ReadCurrentSpellBookCs();
+}
+
+void CampaignCelestialStatus(char* out, size_t outsz) {
+    if (!out || !outsz) return;
+    const uint32_t cs = ReadCurrentSpellBookCs();
+    const char* sbState = (cs == kCsCoronaSpellBk) ? "日冕完整版(76技能)"
+                        : (cs == 0xDFE43411U)      ? "原版战役版(仅44技能，需重进关卡)"
+                        : (cs == 0)                ? "未就绪"
+                                                   : "其它";
+    _snprintf_s(out, outsz, _TRUNCATE,
+                "campaign_celestial=%d overrideHook=%d uiHook=%d blocked=%ld uiRedir=%ld spellbookCS=0x%08X (%s)",
+                GetCampaignCelestial() ? 1 : 0,
+                (int)g_campOverrideHooked, (int)g_campWriteHooked,
+                (long)g_campBlockCount, (long)g_campUiRedirCount,
+                (unsigned)cs, sbState);
+}
+
+struct CampApplyReq {
+    char* out;
+    size_t outsz;
+    int ret;
+};
+
+static int CampaignApplyOnMain(void* p) {
+    CampApplyReq* r = static_cast<CampApplyReq*>(p);
+    const uintptr_t L = LuaState();
+    if (!L) {
+        if (r->out && r->outsz) _snprintf_s(r->out, r->outsz, _TRUNCATE, "未进对局（lua_State 为空）");
+        r->ret = -1;
+        return 0;
+    }
+    TryHookWriteFileFromLua(L);
+    const char* pn = LocalPlayerName();
+    if (!pn || !pn[0]) pn = "Player_1";
+    char tmp[128];
+    const int s0 = LuaCallGlobalOnMain("toggleUI", "_cor", nullptr, nullptr, false, tmp, sizeof(tmp));
+    const int s1 = LuaCallGlobalOnMain("exPlayerTechUnlockBaseTechForPlayer", pn, nullptr, nullptr, false, tmp, sizeof(tmp));
+    const int s2 = LuaCallGlobalOnMain("exPlayerTechChangeTechFaction", pn, "PlayerTechStore_Neutral", nullptr, false, tmp, sizeof(tmp));
+    int okLv = 0;
+    for (int lv = 2; lv <= 10; ++lv) {
+        char num[16];
+        _snprintf_s(num, sizeof(num), _TRUNCATE, "#%d", lv);
+        if (LuaCallGlobalOnMain("exUnlockPlayerGenericRankTech", pn, num, nullptr, false, tmp, sizeof(tmp)) == 0)
+            ++okLv;
+    }
+    ProtocolSetPoints(99);
+    SetProtoUnlock(true);
+    const uint32_t cs = ReadCurrentSpellBookCs();
+    if (r->out && r->outsz) {
+        _snprintf_s(r->out, r->outsz, _TRUNCATE,
+                    "apply(%s): toggleUI=%d unlockBase=%d changeFaction=%d rankLv=%d/9 pts=99 protoUnlock=1 spellbookCS=0x%08X",
+                    pn, s0, s1, s2, okLv, (unsigned)cs);
+    }
+    r->ret = (s1 == 0 && s2 == 0) ? 0 : 1;
+    return 0;
+}
+
+int CampaignCelestialApply(char* out, size_t outsz) {
+    SetCampaignCelestial(true);
+    CampApplyReq req = { out, outsz, -1 };
+    intptr_t tr = 0;
+    if (!CallOnGameThread(&CampaignApplyOnMain, &req, &tr, 4000)) {
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "主线程投递超时（请先切回游戏窗口）");
+        return -1;
+    }
+    return req.ret;
+}
+
 // 通用 Lua C 函数调用：按 RVA 直调引擎导出的脚本接口，参数只支持名字串。
 int LuaCallRva(uint32_t rva, const char* a1, const char* a2, const char* a3,
                char* out, size_t outsz) {
@@ -274,9 +770,9 @@ int LuaCallRva(uint32_t rva, const char* a1, const char* a2, const char* a3,
 // 所以动作名和各参数都必须压成普通 Lua 串（tag=3）。之前用 tag=4（引擎串）是给
 // `ObjectDescription`（0x178670）那个旧误判服务的，对真入口只会取不到值。
 // mode 保留兼容：mode=1 时只影响日志，不再改变压栈类型。
-int LuaExecuteAction(const char* action, const char* a1, const char* a2, const char* a3,
-                     char* out, size_t outsz, int mode) {
-    (void)mode;
+// 真正执行的一段：必须在游戏主线程（跑 Lua 脚本的那条）。
+static int LuaExecuteActionOnMain(const char* action, const char* a1, const char* a2, const char* a3,
+                                  char* out, size_t outsz) {
     if (!action || !action[0]) {
         if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "action 为空");
         return -1;
@@ -289,6 +785,34 @@ int LuaExecuteAction(const char* action, const char* a1, const char* a2, const c
     const int r = LuaPushAndCall(GameBase() + kRvaLuaExecuteAction, strs, 4, out, outsz,
                                  /*engStr=*/false, /*paramsAsLua=*/false);
     return r;
+}
+
+struct LuaActionReq {
+    const char* a[4];
+    char* out;
+    size_t outsz;
+    int ret;
+};
+
+static int LuaActionOnMainThunk(void* p) {
+    LuaActionReq* r = static_cast<LuaActionReq*>(p);
+    r->ret = LuaExecuteActionOnMain(r->a[0], r->a[1], r->a[2], r->a[3], r->out, r->outsz);
+    return 0;
+}
+
+int LuaExecuteAction(const char* action, const char* a1, const char* a2, const char* a3,
+                     char* out, size_t outsz, int mode) {
+    (void)mode;
+    // /action 走的是渲染线程（PostAndWaitN）；Lua 状态归主线程所有，直接跑会和脚本线程
+    //   抢同一批对象（和删除闪退同类的竞态）。投递过去，2 秒不响应就取消而不是硬跑。
+    if (!GameMainTid() || GetCurrentThreadId() == GameMainTid())
+        return LuaExecuteActionOnMain(action, a1, a2, a3, out, outsz);   // 覆盖层没起来：只能就地执行
+    LuaActionReq req = { { action, a1, a2, a3 }, out, outsz, -1 };
+    if (!CallOnGameThread(LuaActionOnMainThunk, &req, nullptr, 2000)) {
+        if (out && outsz) _snprintf_s(out, outsz, _TRUNCATE, "游戏主线程 2 秒未响应，已取消（避免闪退）");
+        return -1;
+    }
+    return req.ret;
 }
 
 // 自检：到 Lua 栈上实际走一遍压栈/取串，报每一步的返回值。

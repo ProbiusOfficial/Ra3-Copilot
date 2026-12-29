@@ -87,6 +87,29 @@ void PlayerFieldsDiff(char* out, size_t outsz);
 // 注意：只能传字符串参数（数字/表参数暂不支持）。返回 -1 表示投递失败，>=0 为引擎返回值。
 int  LuaExecuteAction(const char* action, const char* a1, const char* a2, const char* a3,
                       char* out, size_t outsz, int mode = 0);
+// 按名字查询或保护调用 Lua 全局函数（如 toggleUI / exPlayerTechChangeTechFaction）。
+// 参数以 '#' 开头时按 double 压栈（如 "#10"），其余按 Lua 字符串压栈。
+// inspectOnly=true 时只探测全局是否存在、类型与闭包地址，不执行。
+int  LuaCallGlobal(const char* fnName, const char* a1, const char* a2, const char* a3,
+                   bool inspectOnly, char* out, size_t outsz);
+
+// ---- 战役神州协议（纯内存、零文件修改）----
+// 1. Hook ThingTemplateFactory::overrideTemplate (0x7ED6D0)：阻止官方战役 map.manifest
+//    用 2008 原版 PlayerSpellBook (CommandSet=DFE43411) 覆盖日冕完整魔法书 (B8C4B0E3)；
+// 2. Hook RA3LuaBridge WriteFileAtSearchPath：将 OnUIChecker 写 Data/Aptui/*.version
+//    的 default 在内存里重定向为 _cor（关闭/卸载即还原）。
+void InstallCampaignHooks();
+void CampaignCelestialShutdown();
+void SetCampaignCelestial(bool on);
+bool GetCampaignCelestial();
+void SetCampaignAutoTree(bool on);
+bool GetCampaignAutoTree();
+void CampaignCelestialTick();        // OverlayTick 轻量轮询：进新关/读档时在后台线程自动切协议树
+void CampaignCelestialApplyAsync();  // 面板按钮用：后台线程投递，绝不在 EndScene 里阻塞主线程
+int  CampaignCelestialApply(char* out, size_t outsz);
+void CampaignCelestialStatus(char* out, size_t outsz);
+uint32_t CurrentSpellBookCommandSet();
+
 // 按 RVA 直调引擎 Lua C 函数（参数只支持名字串），用于 ObjectCreateAndFireTempWeapon 一类接口。
 int  LuaCallRva(uint32_t rva, const char* a1, const char* a2, const char* a3,
                 char* out, size_t outsz);

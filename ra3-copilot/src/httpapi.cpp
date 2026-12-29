@@ -153,12 +153,52 @@ int BuildSnapshot(char* buf, int n, bool enemyOnly) {
     return w;
 }
 
-// ---- RE 小工具（安全访问，SEH 包裹）----
+// ---- RE 小工具（安全访问：先 VirtualQuery 校验页属性，再 SEH 兜底；Linux/clang 无 SEH 同样不崩）----
+bool IsMemReadable(uintptr_t at, size_t n) {
+    if (at < 0x10000 || n == 0 || at + n < at) return false;
+    uintptr_t cur = at;
+    const uintptr_t end = at + n;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        const DWORD p = mbi.Protect & 0xFF;
+        if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+        if (p != PAGE_READONLY && p != PAGE_READWRITE && p != PAGE_WRITECOPY &&
+            p != PAGE_EXECUTE_READ && p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY)
+            return false;
+        const uintptr_t regEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regEnd <= cur) return false;
+        cur = regEnd;
+    }
+    return true;
+}
+bool IsMemWritable(uintptr_t at, size_t n) {
+    if (at < 0x10000 || n == 0 || at + n < at) return false;
+    uintptr_t cur = at;
+    const uintptr_t end = at + n;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        const DWORD p = mbi.Protect & 0xFF;
+        if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+        if (p != PAGE_READWRITE && p != PAGE_WRITECOPY &&
+            p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY)
+            return false;
+        const uintptr_t regEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regEnd <= cur) return false;
+        cur = regEnd;
+    }
+    return true;
+}
 bool RdBytes(uintptr_t at, void* dst, size_t n) {
+    if (!IsMemReadable(at, n)) return false;
     __try { memcpy(dst, reinterpret_cast<const void*>(at), n); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 bool WrDword(uintptr_t at, uint32_t v) {
+    if (!IsMemWritable(at, sizeof(uint32_t))) return false;
     __try { *reinterpret_cast<uint32_t*>(at) = v; return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
@@ -190,6 +230,19 @@ static char g_scriptArgs[4][96];
 // RE 实验用：往 DLL 自有内存里放 C 字符串，回地址给 /aicall 当参数。
 // 引擎里大量接口收的是 interned name key / const char*，没有这块就没法按名字查模板。
 static char g_strScratch[8][128];
+
+// /aicall 改投游戏主线程：0x6DDC40 在渲染线程跑时撞对象（C0000005 @0x6DDC65，2026-11-07）。
+// 本构建 __try 是空操作，护栏靠调用方只传已验证的 this；投递本身用删除功能的同一条通道。
+struct ThisCallReq {
+    uintptr_t fn, thiz, a0, a1, a2;
+    int na;
+    uintptr_t ret;
+};
+int ThisCallOnMainThunk(void* p) {
+    ThisCallReq* r = static_cast<ThisCallReq*>(p);
+    r->ret = CallThisFn(r->fn, r->thiz, r->a0, r->a1, r->a2, r->na);
+    return 0;
+}
 
 // 自动落点候选：几何在 HTTP 线程算（只读样本），引擎校验与召唤在渲染线程。
 // PostAndWaitN 串行化 → 两个线程不会同时碰这份缓冲。
@@ -226,9 +279,12 @@ void ExecCmd(CmdSlot& c) {
     case 7:     // 收编
         CmdReply("capture=%d %s", ActSetOwner(), SummonLastError());
         break;
-    case 8:     // 摧毁选中
-        CmdReply("kill=%d", ActKillSelected());
+    case 8: {   // 摧毁选中
+        const int r = ActKillSelected();
+        if (r > 0) CmdReply("kill=%d", r);
+        else       CmdReply("kill=%d %s", r, SummonLastError());
         break;
+    }
     case 9:     // 满级
         CmdReply("rank=%d %s", ActRank(), SummonLastError());
         break;
@@ -288,8 +344,15 @@ void ExecCmd(CmdSlot& c) {
         break;
     }
     case 20: {  // aicall: a1=fnVA a2=this a3..a5=栈参a0,a1,a2 a6=栈参数量(0..3)
-        uintptr_t r = CallThisFn((uintptr_t)c.a1, (uintptr_t)c.a2,
-                                 (uintptr_t)c.a3, (uintptr_t)c.a4, (uintptr_t)c.a5, (int)c.a6);
+        // 必须投游戏主线程：本槽位本身在渲染线程跑，直接调会把逻辑线程的对象踩坏。
+        ThisCallReq req = { (uintptr_t)c.a1, (uintptr_t)c.a2,
+                            (uintptr_t)c.a3, (uintptr_t)c.a4, (uintptr_t)c.a5, (int)c.a6, 0 };
+        if (!CallOnGameThread(ThisCallOnMainThunk, &req, nullptr, 2000)) {
+            CmdReply("aicall fn=%08X this=%08X 未执行：游戏主线程 2 秒未响应",
+                     (unsigned)c.a1, (unsigned)c.a2);
+            break;
+        }
+        uintptr_t r = req.ret;
         if (r == 0xDEADDEADu) {
             uintptr_t ea = 0; uint32_t ec = 0; LastThisCallExc(&ea, &ec);
             CmdReply("aicall fn=%08X this=%08X ret=DEADDEAD exc@%08X code=%08X",
@@ -1061,6 +1124,36 @@ void Handle(SOCKET c, char* req) {
         return;
     }
     // ---- 只读 RE：/read ----
+    if (strcmp(path, "/campaign") == 0) {
+        // 战役神州协议：?on=1|0 开关保护，?act=apply 一键切神州协议树，不带参返回状态
+        char act[32] = { 0 }, onv[16] = { 0 }, msg[512] = { 0 };
+        if (GetParam(query, "on", onv, sizeof(onv))) {
+            ra3::SetCampaignCelestial(atoi(onv) != 0);
+        }
+        if (GetParam(query, "act", act, sizeof(act)) && strcmp(act, "apply") == 0) {
+            ra3::CampaignCelestialApply(msg, sizeof(msg));
+        } else {
+            ra3::CampaignCelestialStatus(msg, sizeof(msg));
+        }
+        int w = _snprintf_s(out, sizeof(out), _TRUNCATE, "%s\n", msg);
+        HttpSend(c, out, w);
+        return;
+    }
+    if (strcmp(path, "/luaglobal") == 0) {
+        // 保护调用或探测 Lua 全局函数：?fn=toggleUI&a1=_cor[&a2=..&a3=..&inspect=1]
+        char raw[128], fnName[128] = { 0 }, a1[128] = { 0 }, a2[128] = { 0 }, a3[128] = { 0 };
+        if (GetParam(query, "fn", raw, sizeof(raw))) URLDecode(raw, fnName, sizeof(fnName));
+        if (GetParam(query, "a1", raw, sizeof(raw))) URLDecode(raw, a1, sizeof(a1));
+        if (GetParam(query, "a2", raw, sizeof(raw))) URLDecode(raw, a2, sizeof(a2));
+        if (GetParam(query, "a3", raw, sizeof(raw))) URLDecode(raw, a3, sizeof(a3));
+        const bool inspect = GetParamInt(query, "inspect", 0) != 0;
+        char msg[512] = { 0 };
+        ra3::LuaCallGlobal(fnName, a1[0] ? a1 : nullptr, a2[0] ? a2 : nullptr,
+                           a3[0] ? a3 : nullptr, inspect, msg, sizeof(msg));
+        int w = _snprintf_s(out, sizeof(out), _TRUNCATE, "%s\n", msg);
+        HttpSend(c, out, w);
+        return;
+    }
     if (strcmp(path, "/read") == 0 || strcmp(path, "/hex") == 0) {
         char ab[32] = { 0 };
         GetParam(query, "addr", ab, sizeof(ab));
@@ -2315,7 +2408,23 @@ void Handle(SOCKET c, char* req) {
         return;
     }
 #endif
-    PostAndWaitN(fn, args, na, r, sizeof(r));
+    if (fn == 20) {
+        // aicall：由 HTTP 线程直接 PostMessage 给主线程。经渲染线程再 SendMessage 会和
+        //   等收帧的主线程互等（2026-11-07 实测 /aicall、/kill 全部 2 秒超时）。
+        ThisCallReq req = { (uintptr_t)(uint32_t)args[0], (uintptr_t)(uint32_t)args[1],
+                            (uintptr_t)(uint32_t)args[2], (uintptr_t)(uint32_t)args[3],
+                            (uintptr_t)(uint32_t)args[4], args[5], 0 };
+        intptr_t ignored = 0;
+        if (PostToGameThread(ThisCallOnMainThunk, &req, &ignored, 2000))
+            _snprintf_s(r, sizeof(r), _TRUNCATE, "aicall fn=%08X this=%08X ret=%08X",
+                        (unsigned)args[0], (unsigned)args[1], (unsigned)req.ret);
+        else
+            _snprintf_s(r, sizeof(r), _TRUNCATE,
+                        "aicall fn=%08X this=%08X 未执行：游戏主线程 2 秒未响应",
+                        (unsigned)args[0], (unsigned)args[1]);
+    } else {
+        PostAndWaitN(fn, args, na, r, sizeof(r));
+    }
     _snprintf_s(out, sizeof(out), _TRUNCATE, "%s", r);
     if (isAi) { InterlockedIncrement(&g_aiCalls); AiLogLine("AI %s -> %s", path, r); }
     HttpSend(c, out, (int)strlen(out));

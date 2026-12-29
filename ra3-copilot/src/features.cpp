@@ -9,6 +9,13 @@
 
 namespace ra3 {
 
+// 删除/击杀后清掉选中兜底缓存：SelBegin 只应信任选中管理器的实时链表，
+//   旧 g_selUnit 可能已被引擎回收并复用（第三次删除闪退的加速器）。
+void ClearSelCache() {
+    g_selUnit = 0;
+    g_selTick = 0;
+}
+
 // ---- stub 引用的全局量定义 ----
 extern "C" {
 uint32_t g_localPlayerId  = 0;
@@ -450,6 +457,13 @@ HookStatus InstallHooks() {
 // 逐站回读校验；返回成功回写数。code cave（AllocCave 的 64B/站）不回收：site 还原后
 //   无人再跳入，泄漏量 ≈1.3KB/轮，可忽略。
 int RemoveHooks() {
+    // 先把所有功能开关清零，再还原所有独立静态补丁（免费建造 / 协议免基地 / 血条常显），
+    // 确保卸载后游戏内存不残留任何修改，避免联机异常。
+    std::memset(g_flags, 0, sizeof(g_flags));
+    if (GetFreeBuild())   SetFreeBuild(false);
+    if (GetProtoUnlock()) SetProtoUnlock(false);
+    if (GetHealthBarAlways()) SetHealthBarAlways(false);
+
     int ok = 0;
     for (int k = 0; k < g_installedCount; ++k) {
         const HookDef& h = kHooks[g_installedIdx[k]];
