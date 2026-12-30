@@ -134,6 +134,13 @@ python tools/exe_fingerprint.py --game "<ra3_1.12.game 路径>"
 
 单文件版会把运行文件释放到 `%LOCALAPPDATA%\Ra3Copilot\`；日志、按键配置、面板布局都在该目录。
 
+### 更新
+
+主界面「版本」行点「检查更新」：有新版本时优先只下与本程序字节匹配的差分补丁（通常几十 KB），
+校验通过后点「立即重启」或退出启动器即自动切换；当前程序不是已发布版本时回退下载完整包。
+命令行 `--update-check` / `--update-apply` 做同样的事，结果写运行目录 `update_report.txt`。
+清单格式、校验与发布侧流程见 [docs/增量更新.md](../docs/增量更新.md)。
+
 ### 界面
 
 多浮动面板（呼出键总开关；面板可各自拖动，由主面板控制显隐）。启动默认只展开主面板。
@@ -255,7 +262,8 @@ CE 原表 Ctrl+F8 只翻 `iEnable+0xF` / `+0x10` 两个标志字节，是**纯�
 | `httpapi.h` / `httpapi.cpp` | 进程内 HTTP 调试接口 + MCP 端点 |
 | `units_corona.h` | 可召唤单位 / 箱子代码表（自动生成） |
 | `dllmain.cpp` | DLL 入口 |
-| `launcher.cpp` | 单文件启动器（ImGui / D3D9；注入 / 卸载 / 重载 / 状态与日志） |
+| `launcher.cpp` | 单文件启动器（ImGui / D3D9；注入 / 卸载 / 重载 / 状态与日志 / 更新入口） |
+| `updater.h` / `updater.cpp` | 自更新：拉取 `update.txt`、zstd 差分补丁还原、SHA-256 校验、暂存与自身切换 |
 | `injectcore.h` / `injectcore.cpp` | 注入、卸载、模块表 / HTTP 判活（启动器与命令行共用） |
 | `ui_theme.h` | 局内 overlay 与启动器共用的 ImGui 主题 / 中文字体 |
 | `injector.cpp` | 命令行注入器 |
@@ -270,7 +278,8 @@ ra3-copilot/
 ├── README.md           本文档
 ├── imgui/              Dear ImGui v1.91.4（核心 + dx9/win32 backend）
 ├── third_party/
-│   └── minhook-1.3.3/  MinHook（inline hook，BSD-2）
+│   ├── minhook-1.3.3/  MinHook（inline hook，BSD-2）
+│   └── zstd/           zstd 1.5.6 单文件解码器（zstddeclib.c，BSD-3）
 ├── res/                启动器资源（图标 / manifest / 内嵌 DLL 与 MCP）
 ├── src/                见上「模块清单」
 ├── mcp/

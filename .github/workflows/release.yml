@@ -257,6 +257,9 @@ jobs:
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -264,16 +267,50 @@ jobs:
           merge-multiple: true
           path: dist
 
+      # 增量更新：拿最近几个已发布版本的 exe 做 zstd 差分，生成 update.txt + *.exepatch
+      - name: Build update feed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.ref_name }}"
+          repo="${{ github.repository }}"
+          if ! python3 -m pip install --quiet zstandard 2>/dev/null; then
+            python3 -m pip install --quiet --break-system-packages zstandard
+          fi
+          mkdir -p prev
+          mapfile -t prev_tags < <(gh release list --repo "$repo" --limit 20 --exclude-drafts \
+            --json tagName --jq '.[].tagName' | grep -vx "$tag" | head -5 || true)
+          for t in "${prev_tags[@]}"; do
+            [ -n "$t" ] || continue
+            gh release download "$t" --repo "$repo" \
+              --pattern "Ra3Copilot-${t}-win-x86.exe" --dir prev --clobber || true
+          done
+          ls -la prev || true
+          python3 ra3-copilot/tools/gen_update_feed.py \
+            --tag "$tag" \
+            --exe "dist/Ra3Copilot-${tag}-win-x86.exe" \
+            --prev-dir prev --out dist
+          echo "=== update.txt ==="
+          cat dist/update.txt
+
       - name: Build checksums
         shell: bash
         run: |
           set -euo pipefail
+          tag="${{ github.ref_name }}"
           cd dist
-          sha256sum \
-            "Ra3Copilot-${{ github.ref_name }}-win-x86.zip" \
-            "Ra3Copilot-${{ github.ref_name }}-win-x86.exe" \
-            "Ra3Copilot-${{ github.ref_name }}-linux-proton.tar.gz" \
-            > SHA256SUMS.txt
+          files=(
+            "Ra3Copilot-${tag}-win-x86.zip"
+            "Ra3Copilot-${tag}-win-x86.exe"
+            "Ra3Copilot-${tag}-linux-proton.tar.gz"
+            "update.txt"
+          )
+          for f in *.exepatch; do
+            [ -e "$f" ] && files+=("$f")
+          done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish release
@@ -284,6 +321,8 @@ jobs:
             dist/Ra3Copilot-${{ github.ref_name }}-win-x86.zip
             dist/Ra3Copilot-${{ github.ref_name }}-win-x86.exe
             dist/Ra3Copilot-${{ github.ref_name }}-linux-proton.tar.gz
+            dist/update.txt
+            dist/*.exepatch
             dist/SHA256SUMS.txt
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
@@ -304,11 +343,14 @@ jobs:
             "Ra3Copilot-$tag-win-x86.zip" \
             "Ra3Copilot-$tag-win-x86.exe" \
             "Ra3Copilot-$tag-linux-proton.tar.gz" \
-            "SHA256SUMS.txt")
+            "SHA256SUMS.txt" \
+            "update.txt")
           gh api "repos/$repo/releases/tags/$tag" --jq '.assets[] | [.name, .id] | @tsv' |
           while IFS=$'\t' read -r name id; do
-            if ! grep -qxF "$name" <<< "$keep"; then
-              echo "删除旧资产: $name"
-              gh api -X DELETE "repos/$repo/releases/assets/$id"
-            fi
+            if grep -qxF "$name" <<< "$keep"; then continue; fi
+            case "$name" in
+              Ra3Copilot-"$tag"-from-*.exepatch) continue ;;
+            esac
+            echo "删除旧资产: $name"
+            gh api -X DELETE "repos/$repo/releases/assets/$id"
           done

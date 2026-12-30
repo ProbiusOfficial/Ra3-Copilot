@@ -111,7 +111,9 @@ git push origin v1.0.0
 - `Ra3Copilot-<tag>-win-x86.zip`：Windows 完整包（启动器 + DLL + 注入器 + 诊断器 + 说明）
 - `Ra3Copilot-<tag>-win-x86.exe`：Windows 单文件启动器
 - `Ra3Copilot-<tag>-linux-proton.tar.gz`：Linux / Steam Proton 包（`Ra3Copilot-win/` + `ra3copilot.sh`，解压到独立目录后运行 `./ra3copilot.sh`）
-- `SHA256SUMS.txt`：覆盖上面三个
+- `update.txt`：增量更新清单（最新版本号、exe 大小与 sha256、各基线版本的补丁条目）
+- `Ra3Copilot-<tag>-from-<prev>.exepatch`：与最近几个已发布版本的差分补丁（通常几十 KB）
+- `SHA256SUMS.txt`：覆盖上述全部产物
 
 - 版本号取自 `ra3-copilot/res/launcher.rc` 的 `FILEVERSION`；与 tag 不符时 CI 只告警，exe 属性里的版本会对不上
 - `workflow_dispatch` 手动触发只构建、不发布
@@ -127,6 +129,7 @@ git push origin v1.0.0
    - 已注入时显示「卸载修改器」，另有「重载修改器」用于更新 DLL 后重新注入
 3. 游戏内 `F12` 显示 / 隐藏菜单（呼出键可在启动器或局内面板里改）；资源、战斗、单位、召唤、协议、战场感知按面板分组，快捷键在「设置 → 快捷键」里查看与改键
 4. AI 接入无需开关：接口注入即**常驻监听** `127.0.0.1:17832`；启动器「MCP 配置」可复制客户端配置
+5. 更新：启动器主界面「版本」行 →「检查更新」，有新版本时优先只下差分补丁，退出时自动切换；详见 [docs/增量更新.md](docs/增量更新.md)
 
 > 单文件版运行时会把 `ra3copilot.dll`、MCP 脚本与目录释放到 `%LOCALAPPDATA%\Ra3Copilot\`；
 > 日志、按键配置、面板布局也都在这个目录，启动器「打开目录」可直达。
@@ -137,10 +140,10 @@ git push origin v1.0.0
 ├── ra3-copilot/            产品本体
 │   ├── src/               sdk.h（RVA/AOB 常量表）/ hook / features / overlay / actions
 │   │                      aicmd（AIUpdate 直调）/ battlefield（战场枚举）/ httpapi / symres（符号解析）
-│   │                      protocol（秘密协议授予）/ stubs.asm（MASM stub）
+│   │                      protocol（秘密协议授予）/ updater（自更新：清单 / 差分补丁 / 切换）/ stubs.asm（MASM stub）
 │   │                      units_corona.h（可召唤单位代码表）/ protocols_corona.h（技能名与门槛表）
 │   ├── imgui/             Dear ImGui v1.91.4（MIT）
-│   ├── third_party/       MinHook 1.3.3（BSD-2-Clause）
+│   ├── third_party/       MinHook 1.3.3（BSD-2-Clause）/ zstd 1.5.6 单文件解码器（BSD-3-Clause）
 │   ├── tools/             AOB 预检 / 注入诊断 / 渲染探针等脚本
 │   ├── mcp/               脑机接口（MCP stdio 服务器 + 单位目录）
 │   ├── build.bat / deploy.bat / refresh_dll.bat
@@ -152,7 +155,7 @@ git push origin v1.0.0
 │   └── tools/             提取逻辑：哈希算法 / 图鉴拉取 / 清单生成 / 建站
 └── docs/                  面向使用者与二次开发者：AI 接入指南 / HTTP 调试接口 / MCP 脑机接口
                            局内渲染 / 动态注入与热重载 / 单位操作与召唤 / 秘密协议
-                           协议技能基地前置 / 召唤状态字根因 / 无限缩放 / 落点与坐标
+                           协议技能基地前置 / 召唤状态字根因 / 无限缩放 / 落点与坐标 / 增量更新
 ```
 
 官网源码不在这棵树上 —— 它单独占 `gh-pages` 分支（`index.html` / `units.html` / `assets/`），
@@ -174,6 +177,7 @@ git push origin v1.0.0
 ## 第三方组件
 
 - [MinHook](https://github.com/TsudaKageyu/minhook) 1.3.3 —— BSD-2-Clause（`ra3-copilot/third_party/`）
+- [zstd](https://github.com/facebook/zstd) 1.5.6（单文件解码器）—— BSD-3-Clause（`ra3-copilot/third_party/zstd/`）
 - [Dear ImGui](https://github.com/ocornut/imgui) v1.91.4 —— MIT（`ra3-copilot/imgui/`）
 
 ## 致谢

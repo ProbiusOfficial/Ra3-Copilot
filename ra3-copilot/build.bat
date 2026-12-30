@@ -78,17 +78,23 @@ if errorlevel 1 (
 copy /Y build_out\ra3copilot.map ra3copilot.map >nul 2>&1
 
 echo [4/5] Building Ra3Copilot.exe (single-file launcher)
+if not exist obj_zstd mkdir obj_zstd >nul 2>&1
+cl /nologo /O2 /MT /c /Fo:obj_zstd\zstddeclib.obj third_party\zstd\zstddeclib.c
+if errorlevel 1 (
+    echo [x] zstd decoder build failed
+    exit /b 1
+)
 rc /nologo /fo build_out\launcher.res res\launcher.rc
 if errorlevel 1 (
     echo [x] resource compile failed
     exit /b 1
 )
 cl /nologo /O2 /MT /EHsc /W3 /utf-8 /DUNICODE /D_UNICODE ^
-    /Fe:build_out\Ra3Copilot.exe src\launcher.cpp src\campaign_patch.cpp src\injectcore.cpp src\buildinfo.cpp build_out\launcher.res ^
+    /Fe:build_out\Ra3Copilot.exe src\launcher.cpp src\updater.cpp src\campaign_patch.cpp src\injectcore.cpp src\buildinfo.cpp obj_zstd\zstddeclib.obj build_out\launcher.res ^
     imgui\imgui.cpp imgui\imgui_draw.cpp imgui\imgui_tables.cpp imgui\imgui_widgets.cpp ^
     imgui\backends\imgui_impl_dx9.cpp imgui\backends\imgui_impl_win32.cpp ^
     /I src /I res /I imgui /I imgui\backends ^
-    /link /SUBSYSTEM:WINDOWS /MANIFEST:NO shell32.lib comdlg32.lib advapi32.lib user32.lib gdi32.lib d3d9.lib ws2_32.lib
+    /link /SUBSYSTEM:WINDOWS /MANIFEST:NO shell32.lib comdlg32.lib advapi32.lib user32.lib gdi32.lib d3d9.lib ws2_32.lib winhttp.lib
 if errorlevel 1 (
     echo [x] launcher build failed
     exit /b 1

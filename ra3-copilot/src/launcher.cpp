@@ -7,6 +7,8 @@
 //   Ra3Copilot.exe                 正常启动
 //   Ra3Copilot.exe --auto-inject   发现游戏未注入时自动注入一次
 //   Ra3Copilot.exe --extract-only  只释放运行文件并退出（自检 / 排障）
+//   Ra3Copilot.exe --update-check  查最新版本（结果写运行目录 update_report.txt）
+//   Ra3Copilot.exe --update-apply  下载并校验更新，退出时切换（下次启动生效）
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
@@ -25,6 +27,7 @@
 #include "injectcore.h"
 #include "buildinfo.h"
 #include "campaign_patch.h"
+#include "updater.h"
 #include "resource.h"
 #include "imgui.h"
 #include "backends/imgui_impl_win32.h"
@@ -47,9 +50,10 @@ namespace {
 
 const wchar_t* const kWindowClass = L"Ra3CopilotLauncher";
 const wchar_t* const kAppName = L"Ra3-Copilot";
-const wchar_t* const kVersion = L"1.5.1";
+const wchar_t* const kVersion = L"1.5.2";
 
 enum { WM_APP_WORK_DONE = WM_APP + 1 };
+enum { WM_APP_UPDATE_DONE = WM_APP + 2 };
 enum { LOG_INFO = 0, LOG_OK, LOG_WARN, LOG_ERR };
 
 struct WorkResult {
@@ -112,6 +116,14 @@ bool g_closing = false;
 DWORD g_skipAutoPid = 0;       // 手动卸载或多次失败后跳过当前 PID，游戏重启后自动恢复
 DWORD g_autoRetryAfter = 0;    // 注入失败后的退避时间戳
 int   g_autoFailCount = 0;
+
+// 自更新：检查 GitHub 最新版 → 优先下差分补丁 → 退出时替换自身
+enum UpdState { UPD_IDLE = 0, UPD_CHECKING, UPD_AVAILABLE, UPD_DOWNLOADING, UPD_READY, UPD_LATEST, UPD_FAILED };
+int g_updState = UPD_IDLE;
+upd::Plan g_updPlan;
+std::wstring g_updMsg;
+bool g_relaunchAfterExit = false;   // 点「立即重启」：退出时切换完再拉起新版
+std::wstring g_swappedOnStart;      // 启动时刚切换完的新版本号（本次仍是旧进程在跑）
 
 // 战役扩展与全科技模式：勾选 = 启用数据包等长补丁，取消 = 按备份还原。
 // 首次运行时配置缺失，启动时按磁盘现状初始化，避免把已有状态无声改掉。
@@ -1059,6 +1071,57 @@ void OnReload() {
     else { g_chainReload = false; StartInject(); }
 }
 
+// ===== 自更新 =====
+struct UpdResult {
+    int kind = 0;      // 1=检查 2=下载
+    int status = 0;    // 0=成功 1=失败 2=已是最新 3=有更新
+    std::wstring message;
+    upd::Plan plan;
+};
+
+DWORD WINAPI UpdateCheckThread(LPVOID) {
+    auto* r = new UpdResult;
+    r->kind = 1;
+    const upd::Status st = upd::Check(upd::SelfPath(), kVersion, r->plan);
+    if (st == upd::Status::Available) r->status = 3;
+    else if (st == upd::Status::UpToDate) r->status = 2;
+    else {
+        r->status = 1;
+        r->message = r->plan.message.empty() ? std::wstring(L"检查更新失败") : r->plan.message;
+    }
+    PostMessageW(g_wnd, WM_APP_UPDATE_DONE, 0, reinterpret_cast<LPARAM>(r));
+    return 0;
+}
+
+DWORD WINAPI UpdateDownloadThread(LPVOID arg) {
+    auto* plan = static_cast<upd::Plan*>(arg);
+    auto* r = new UpdResult;
+    r->kind = 2;
+    r->plan = *plan;
+    delete plan;
+    bool usedPatch = false;
+    std::wstring msg;
+    r->status = upd::Stage(upd::SelfPath(), g_runtimeDir, r->plan, usedPatch, msg) ? 0 : 1;
+    r->message = msg;
+    PostMessageW(g_wnd, WM_APP_UPDATE_DONE, 0, reinterpret_cast<LPARAM>(r));
+    return 0;
+}
+
+void StartUpdateCheck() {
+    if (g_updState == UPD_CHECKING || g_updState == UPD_DOWNLOADING) return;
+    g_updState = UPD_CHECKING;
+    g_updMsg.clear();
+    CreateThread(nullptr, 0, UpdateCheckThread, nullptr, 0, nullptr);
+}
+
+void StartUpdateDownload() {
+    if (g_updState != UPD_AVAILABLE) return;
+    g_updState = UPD_DOWNLOADING;
+    g_updMsg.clear();
+    auto* plan = new upd::Plan(g_updPlan);
+    CreateThread(nullptr, 0, UpdateDownloadThread, plan, 0, nullptr);
+}
+
 // ===================== D3D9 / ImGui =====================
 bool CreateDeviceD3D(HWND hwnd) {
     g_d3d = Direct3DCreate9(D3D_SDK_VERSION);
@@ -1162,6 +1225,71 @@ const ImVec4 kAccent(0.35f, 0.85f, 0.95f, 1.f);
 const ImVec4 kWarn(0.95f, 0.72f, 0.30f, 1.f);
 const ImVec4 kDim(0.56f, 0.61f, 0.66f, 1.f);      // 弱化说明
 const ImVec4 kDesc(0.82f, 0.86f, 0.90f, 1.f);     // 键位说明正文
+
+std::wstring SizeLabel(unsigned long long n) {
+    wchar_t b[32];
+    if (n >= 1024ULL * 1024ULL)
+        _snwprintf_s(b, _TRUNCATE, L"%.1f MB", static_cast<double>(n) / (1024.0 * 1024.0));
+    else if (n >= 1024ULL)
+        _snwprintf_s(b, _TRUNCATE, L"%.1f KB", static_cast<double>(n) / 1024.0);
+    else
+        _snwprintf_s(b, _TRUNCATE, L"%llu B", n);
+    return b;
+}
+
+// 自更新一行：版本号 + 检查 / 下载 / 重启 / 失败原因
+void DrawUpdateRow() {
+    const float s = g_scale;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(kAccent, "版本 v%s", ToUtf8(kVersion).c_str());
+    ImGui::SameLine(0, 14 * s);
+    switch (g_updState) {
+    case UPD_IDLE:
+        if (ImGui::SmallButton("检查更新")) StartUpdateCheck();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("检查 GitHub 最新版本；小版本更新只下载差分补丁");
+        break;
+    case UPD_CHECKING:
+        ImGui::TextDisabled("正在检查更新…");
+        break;
+    case UPD_LATEST:
+        ImGui::TextDisabled("已是最新");
+        ImGui::SameLine(0, 8 * s);
+        if (ImGui::SmallButton("再查")) StartUpdateCheck();
+        break;
+    case UPD_AVAILABLE: {
+        const unsigned long long sz = g_updPlan.usePatch ? g_updPlan.patchSize : g_updPlan.exeSize;
+        const std::wstring label = L"下载 v" + g_updPlan.version + L"（" + SizeLabel(sz) +
+            (g_updPlan.usePatch ? L" 差分补丁" : L" 完整包") + L"）";
+        if (ImGui::SmallButton(ToUtf8(label).c_str())) StartUpdateDownload();
+        if (ImGui::IsItemHovered()) {
+            if (g_updPlan.usePatch)
+                ImGui::SetTooltip("与当前版本做二进制差分还原，不必重下完整程序\n基线 v%s",
+                                  ToUtf8(g_updPlan.fromVersion).c_str());
+            else
+                ImGui::SetTooltip("当前程序与已发布版本不一致，下载完整包");
+        }
+        break;
+    }
+    case UPD_DOWNLOADING:
+        ImGui::TextDisabled("正在下载更新…");
+        break;
+    case UPD_READY:
+        ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.65f, 1.f), "v%s 已下载，退出时自动切换",
+                           ToUtf8(g_updPlan.version).c_str());
+        ImGui::SameLine(0, 8 * s);
+        if (ImGui::SmallButton("立即重启")) {
+            g_relaunchAfterExit = true;
+            PostMessageW(g_wnd, WM_CLOSE, 0, 0);
+        }
+        break;
+    case UPD_FAILED:
+        ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.45f, 1.f), "%s", ToUtf8(g_updMsg).c_str());
+        ImGui::SameLine(0, 8 * s);
+        if (ImGui::SmallButton("重试")) StartUpdateCheck();
+        break;
+    }
+}
 
 // 主界面：状态 + 动作 + 运行记录
 void DrawMainPage() {
@@ -1285,6 +1413,8 @@ void DrawMainPage() {
         }
     }
 
+    ImGui::Separator();
+    DrawUpdateRow();
     ImGui::Separator();
     DrawLogPanel();
 }
@@ -1748,6 +1878,36 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         RefreshStatus(true);
         return 0;
     }
+    case WM_APP_UPDATE_DONE: {
+        auto* r = reinterpret_cast<UpdResult*>(l);
+        if (r) {
+            if (r->kind == 1) {
+                if (r->status == 3) {
+                    g_updPlan = r->plan;
+                    g_updState = UPD_AVAILABLE;
+                    AppendLog(L"发现新版本 v" + r->plan.version, LOG_INFO);
+                } else if (r->status == 2) {
+                    g_updState = UPD_LATEST;
+                } else {
+                    g_updState = UPD_FAILED;
+                    g_updMsg = r->message;
+                    AppendLog(L"检查更新失败：" + r->message, LOG_WARN);
+                }
+            } else {
+                if (r->status == 0) {
+                    g_updPlan = r->plan;
+                    g_updState = UPD_READY;
+                    AppendLog(r->message, LOG_OK);
+                } else {
+                    g_updState = UPD_FAILED;
+                    g_updMsg = r->message;
+                    AppendLog(L"更新失败：" + r->message, LOG_ERR);
+                }
+            }
+            delete r;
+        }
+        return 0;
+    }
     case WM_CLOSE: {
         if (g_relaunching) {
             DestroyWindow(h);
@@ -1848,6 +2008,54 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
         return 0;
     }
 
+    const std::wstring selfPath = upd::SelfPath();
+
+    // 命令行自更新：--update-check 只查不动；--update-apply 下载校验并当场切换
+    const bool updCheck = cmdLine && wcsstr(cmdLine, L"--update-check");
+    const bool updApply = cmdLine && wcsstr(cmdLine, L"--update-apply");
+    if (updCheck || updApply) {
+        std::wstring report = L"version=" + std::wstring(kVersion) + L"\r\n";
+        upd::Plan plan;
+        const upd::Status st = upd::Check(selfPath, kVersion, plan);
+        int rc = 0;
+        if (st == upd::Status::Error) {
+            report += L"result=error\r\nmessage=" + plan.message + L"\r\n";
+            rc = 1;
+        } else if (st == upd::Status::UpToDate) {
+            report += L"result=up-to-date\r\nremote=" + plan.version + L"\r\n";
+        } else {
+            report += L"remote=" + plan.version + L"\r\n";
+            if (plan.usePatch) {
+                report += L"method=patch\r\nfrom=" + plan.fromVersion + L"\r\n";
+                report += L"patch=" + plan.patchName + L"\r\n";
+                report += L"patch_size=" + std::to_wstring(plan.patchSize) + L"\r\n";
+            } else {
+                report += L"method=full\r\nexe=" + plan.exeName + L"\r\n";
+                report += L"exe_size=" + std::to_wstring(plan.exeSize) + L"\r\n";
+            }
+            if (updCheck) {
+                report += L"result=available\r\n";
+            } else {
+                bool usedPatch = false;
+                std::wstring msg;
+                const bool ok = upd::Stage(selfPath, g_runtimeDir, plan, usedPatch, msg);
+                report += std::wstring(L"result=") + (ok ? L"staged" : L"error") + L"\r\n";
+                report += L"message=" + msg + L"\r\n";
+                if (ok) {
+                    std::wstring ver, err;
+                    if (upd::SwapIfPending(selfPath, g_runtimeDir, ver, err))
+                        report += L"swapped=1\r\n";
+                    else
+                        report += L"swapped=0\r\nswap_note=" + err + L"\r\n";
+                } else {
+                    rc = 1;
+                }
+            }
+        }
+        WriteTextFile(Join(g_runtimeDir, L"update_report.txt"), report);
+        return rc;
+    }
+
     HANDLE mutex = nullptr;
     if (!elevated) {
         mutex = CreateMutexW(nullptr, TRUE, L"Ra3Copilot.Launcher.SingleInstance");
@@ -1860,6 +2068,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
             CloseHandle(mutex);
             return 0;
         }
+    }
+
+    // 上次退出时留下的更新：启动时先完成切换（本次进程仍是旧映像，新文件供下次启动）
+    upd::CleanupStale(selfPath, g_runtimeDir);
+    {
+        std::wstring ver, err;
+        if (upd::SwapIfPending(selfPath, g_runtimeDir, ver, err)) g_swappedOnStart = ver;
+        else if (!err.empty()) { g_updState = UPD_FAILED; g_updMsg = err; }
     }
 
     InitDpiEarly();
@@ -1922,6 +2138,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     AppendLog(std::wstring(L"Ra3-Copilot ") + kVersion + L" 已启动", LOG_OK);
     AppendLog(L"运行目录：" + g_runtimeDir, LOG_INFO);
     if (elevated) AppendLog(L"已获得管理员权限", LOG_INFO);
+    if (!g_swappedOnStart.empty())
+        AppendLog(L"启动文件已切换到 v" + g_swappedOnStart + L"（本次仍由上一版启动，再开一次即新版本）", LOG_OK);
     CuSync(!g_pid);        // 游戏运行中只读探测，不碰数据包
     if (g_autoOnce && g_pid && !g_loaded) StartInject();
 
@@ -1957,6 +2175,24 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int show) {
     }
 
     if (ImGui::GetCurrentContext()) Cleanup();
+
+    // 退出时切换已下载的新版本；点过「立即重启」就紧接着拉起新版
+    {
+        std::wstring ver, err;
+        const bool swapped = upd::SwapIfPending(selfPath, g_runtimeDir, ver, err);
+        if (g_relaunchAfterExit && swapped) {
+            std::wstring cmd = L"\"" + selfPath + L"\"";
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(selfPath.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr,
+                               g_exeDir.c_str(), &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+    }
+
     if (mutex) CloseHandle(mutex);
     return 0;
 }
