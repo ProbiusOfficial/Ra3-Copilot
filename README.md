@@ -63,22 +63,24 @@ cd ra3-copilot
 OUT=build_linux bash tools/build_linux.sh     # 产物 build_linux/ra3copilot.dll
 ```
 
-游戏通过 Proton 运行时，用同前缀的 wine 注入（脚本自动从游戏进程读取 `WINEPREFIX`）：
+游戏通过 Proton 运行时，先启动游戏进入对局。Linux 发布包解压到任意独立目录（不要放进游戏目录）：
 
 ```bash
-cd "Red Alert 3"
-./ra3copilot.sh inject      # 注入（先启动游戏、进入对局）
-./ra3copilot.sh ping        # 查接口
+./ra3copilot.sh            # 常驻监听：检测到游戏自动注入，脚本退出自动卸载
+./ra3copilot.sh inject     # 单次注入
+./ra3copilot.sh unload     # 单次卸载
+./ra3copilot.sh status     # 查看游戏进程与注入状态
+./ra3copilot.sh ping       # 查接口
 ```
 
-想省掉手动注入，可把 Steam 启动项改成（路径换成脚本实际位置）：
+也可把 Steam 启动项写成（路径换成脚本实际位置）：
 
 ```
-"/path/to/Red Alert 3/ra3copilot.sh" launch %command%
+"/path/to/ra3copilot.sh" launch %command%
 ```
 
-`launch` 原样启动游戏，并在 `RA3_1.12.game` 进程出现后自动注入；注入输出写到
-`Ra3Copilot-win/inject-launch.log`。DLL 自己会等 `d3d9.dll`，启动即注入是安全的。
+`launch` 原样启动游戏，并在 `RA3_1.12.game` 进程出现后自动注入；日志写到 `~/.local/state/ra3-copilot/`，
+不向游戏目录写入任何文件。
 
 排查开关放在 DLL 同目录的 `ra3copilot_debug.ini`（注入型 DLL 读不到注入器的环境变量）：
 
@@ -108,7 +110,7 @@ git push origin v1.0.0
 
 - `Ra3Copilot-<tag>-win-x86.zip`：Windows 完整包（启动器 + DLL + 注入器 + 诊断器 + 说明）
 - `Ra3Copilot-<tag>-win-x86.exe`：Windows 单文件启动器
-- `Ra3Copilot-<tag>-linux-proton.tar.gz`：Linux / Steam Proton 包（`Ra3Copilot-win/` + `ra3copilot.sh`，解压到游戏根目录）
+- `Ra3Copilot-<tag>-linux-proton.tar.gz`：Linux / Steam Proton 包（`Ra3Copilot-win/` + `ra3copilot.sh`，解压到独立目录后运行 `./ra3copilot.sh`）
 - `SHA256SUMS.txt`：覆盖上面三个
 
 - 版本号取自 `ra3-copilot/res/launcher.rc` 的 `FILEVERSION`；与 tag 不符时 CI 只告警，exe 属性里的版本会对不上
@@ -120,7 +122,7 @@ git push origin v1.0.0
 ## 使用
 
 1. 启动游戏并进入对局（遭遇战 / 战役均可）
-2. 双击 `Ra3Copilot.exe`：自动识别游戏进程；点「注入修改器」即可
+2. 双击 `Ra3Copilot.exe`：自动识别游戏进程并注入（默认自动注入；关闭启动器时自动卸载并还原游戏内存）
    - 游戏以管理员权限运行时，启动器会请求一次 UAC 提权
    - 已注入时显示「卸载修改器」，另有「重载修改器」用于更新 DLL 后重新注入
 3. 游戏内 `F12` 显示 / 隐藏菜单（呼出键可在启动器或局内面板里改）；资源、战斗、单位、召唤、协议、战场感知按面板分组，快捷键在「设置 → 快捷键」里查看与改键
