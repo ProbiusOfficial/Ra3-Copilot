@@ -23,7 +23,8 @@
 #define LUA_GETGLOBAL (::ra3::IsSteamBuild() ? 0x00AA70U : 0x00AA50U)
 #define LUA_TOSTR     (::ra3::IsSteamBuild() ? 0x00A5F0U : 0x00A5D0U)
 #define LUA_TYPE      (::ra3::IsSteamBuild() ? 0x00A540U : 0x00A520U)
-#define LUA_CALL      0x003E30U   // 零售实测保护调用 lua_call(L, nargs, nresults)；调用前校验首 4 字节
+// lua_call(L, nargs, nresults)：与上面 Lua C API 段同一偏移（Steam +0x20），入口 83 EC 08 8B 校验
+#define LUA_CALL      (::ra3::IsSteamBuild() ? 0x003E50U : 0x003E30U)
 
 // Upgrade 注册表查询 / team 侧函数（入口 20 字节在两版唯一命中）
 #define G_UPG_LOOKUP (::ra3::IsSteamBuild() ? 0x00186CF0U : 0x001456F0U)
@@ -434,7 +435,8 @@ namespace {
 constexpr uint32_t kTypeGameObject   = 0x942FFF2DU;
 constexpr uint32_t kInstSpellBook    = 0x0018D55DU;
 constexpr uint32_t kCsCoronaSpellBk  = 0xB8C4B0E3U;  // PlayerSpellBookCommandSetCorona
-constexpr uint32_t kRvaThingOverride = 0x003ED6D0U;  // 零售 VA 0x007ED6D0
+constexpr uint32_t kRvaThingOverrideR = 0x003ED6D0U;  // 零售 VA 0x007ED6D0
+constexpr uint32_t kRvaThingOverrideS = 0x0042B970U;  // Steam VA 0x0082B970（同函数，ret 0xC 三参 stdcall）
 constexpr uint32_t kRvaWriteSearch   = 0x000763E0U;  // RA3LuaBridge.dll WriteFileAtSearchPath
 
 volatile LONG g_campEnabled        = 1;     // 默认开启：进战役即保护日冕魔法书
@@ -541,9 +543,8 @@ void TryHookWriteFileFromLua(uintptr_t L) {
     settop(L, 0);
 }
 
-// 纯只读遍历 Layer 0/1 (0xCD7B5C / 0xCD7B94) 查当前 PlayerSpellBook 的 CommandSet 哈希
+// 纯只读遍历 Layer 0/1（零售 0xCD7B5C/0xCD7B94，Steam 0xCD7ADC/0xCD7B14）查 PlayerSpellBook 的 CommandSet 哈希
 uint32_t ReadCurrentSpellBookCs() {
-    if (IsSteamBuild()) return 0;
     auto rbFind = [](uint32_t root, uint32_t key, uint32_t* outNode) -> uint32_t {
         uint32_t cur = root, best = 0;
         for (int s = 0; s < 64 && cur >= 0x10000; ++s) {
@@ -561,7 +562,10 @@ uint32_t ReadCurrentSpellBookCs() {
         }
         return 0;
     };
-    const uint32_t layers[2] = { 0x00CD7B5CU, 0x00CD7B94U };
+    const uint32_t layers[2] = {
+        IsSteamBuild() ? 0x00CD7ADCU : 0x00CD7B5CU,
+        IsSteamBuild() ? 0x00CD7B14U : 0x00CD7B94U,
+    };
     for (uint32_t layer : layers) {
         uint32_t outerRoot = 0, typeNode = 0;
         if (!Rd32(layer + 0x0C, outerRoot)) continue;
@@ -582,13 +586,15 @@ uint32_t ReadCurrentSpellBookCs() {
 } // namespace
 
 void InstallCampaignHooks() {
-    // 1) Hook ThingTemplateFactory::overrideTemplate (零售 VA 0x007ED6D0)
-    if (!IsSteamBuild() && InterlockedCompareExchange(&g_campOverrideHooked, 0, 0) == 0) {
-        const uintptr_t site = GameBase() + kRvaThingOverride;
-        // AOB 校验前 9 字节：83 EC 10 8B 0D 58 6C CE 00
+    // 1) Hook ThingTemplateFactory::overrideTemplate（零售 0x7ED6D0 / Steam 0x82B970）
+    if (InterlockedCompareExchange(&g_campOverrideHooked, 0, 0) == 0) {
+        const uintptr_t site = GameBase() +
+            (IsSteamBuild() ? kRvaThingOverrideS : kRvaThingOverrideR);
+        // 校验前 9 字节：83 EC 10 8B 0D <ThingFactory 全局>（零售 0xCE6C58 / Steam 0xCEBDE8）
         uint32_t w0 = 0, w1 = 0;
+        const uint32_t wantW1 = IsSteamBuild() ? 0xCEBDE80DU : 0xCE6C580DU;
         if (Rd32(site, w0) && Rd32(site + 4, w1) &&
-            w0 == 0x8B10EC83U && w1 == 0xCE6C580DU) {
+            w0 == 0x8B10EC83U && w1 == wantW1) {
             if (MH_CreateHook(reinterpret_cast<void*>(site),
                               reinterpret_cast<void*>(&HookThingOverride),
                               reinterpret_cast<void**>(&g_origThingOverride)) == MH_OK &&
